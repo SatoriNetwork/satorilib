@@ -29,6 +29,25 @@ def test_with_its_nostr_key_it_asks_for_its_own_list():
     assert asked == ["/api/v1/peer/relays?for=" + "ab" * 32]
 
 
+def test_observation_history_is_the_streams_and_empty_when_it_fails(monkeypatch):
+    from satorilib.server import server
+    rows, asked = [{'observed_at': '1796054401.0', 'value': '19.0'}], []
+    answers = iter([SimpleNamespace(ok=True, json=lambda: rows),
+                    SimpleNamespace(ok=False, status_code=404),
+                    SimpleNamespace(ok=True, json=lambda: {'detail': 'not a list'})])
+
+    def get(url, params=None, timeout=None):
+        asked.append((url, params))
+        return next(answers)            # the fourth call raises
+    monkeypatch.setattr(server.requests, 'get', get)
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client.url = 'https://central.example'
+    assert client.getObservationsHistory('uuid-1') == rows
+    assert asked == [('https://central.example/api/v1/observations/history',
+                      {'stream_uuid': 'uuid-1', 'limit': 1000})]
+    assert [client.getObservationsHistory('uuid-1') for _ in range(3)] == [[], [], []]
+
+
 def test_relay_config_is_asked_with_the_neurons_key(monkeypatch):
     from satorilib.server import server
     asked = []

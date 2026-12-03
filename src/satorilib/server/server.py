@@ -554,6 +554,33 @@ class SatoriServerClient(object):
             logging.error(f'Failed to submit batch predictions: {e}', color='red')
             return None
 
+    def getObservationsHistory(self, streamUuid: str, limit: int = 1000) -> list:
+        """
+        A stream's most recent observations on the Central Server, oldest first,
+        for a neuron new to the stream. Public, so not signed.
+
+        Args:
+            streamUuid: Central's uuid of the stream (as getObservationsBatch gives)
+            limit: Maximum number of observations to return (central's most: 1000)
+
+        Returns:
+            List of {id, stream_uuid, observed_at, value, ts}; empty if it fails
+        """
+        try:
+            r = requests.get(
+                self.url + '/api/v1/observations/history',
+                params={'stream_uuid': streamUuid, 'limit': limit},
+                timeout=15)
+            if not r.ok:
+                logging.warning(
+                    f'observation history fetch failed: status {r.status_code}')
+                return []
+            data = r.json()
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            logging.warning(f'observation history fetch failed: {e}')
+            return []
+
     def getObservationsBatch(self, storage=None, limit: int = 100) -> Union[list, None]:
         """
         Get the latest batch of observations from the Central Server.
