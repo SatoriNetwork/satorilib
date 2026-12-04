@@ -114,15 +114,21 @@ class DatastreamObservation:
     timestamp: int           # Observation time (Unix timestamp)
     value: Any               # The actual data (dict, number, string, list, etc.)
     seq_num: int             # Sequence number for ordering and payment tracking
+    # A prediction of one of central's streams: the game type it is for
+    # (central's games); None names none, and it is left out of the event.
+    game: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary."""
-        return {
+        data = {
             "stream_name": self.stream_name,
             "timestamp": self.timestamp,
             "value": self.value,
             "seq_num": self.seq_num,
         }
+        if self.game:
+            data["game"] = self.game
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DatastreamObservation":
@@ -132,6 +138,7 @@ class DatastreamObservation:
             timestamp=data["timestamp"],
             value=data["value"],
             seq_num=data["seq_num"],
+            game=data.get("game"),
         )
 
     def to_json(self) -> str:
