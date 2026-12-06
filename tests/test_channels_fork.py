@@ -116,26 +116,3 @@ def test_open_voucher_settle_close_withdraw_on_the_fork(fork):
     chans.withdraw(keys['buyer_id'].key.to_0x_hex(), r['id'])
     assert chans.read_channel(r['id'])['closed'] is True
     assert _balance(fork, keys['buyer_wallet'].address) == 5 * SATORI - 3 * price
-
-
-HUB = '0x195083eE270ad89459e8dbF2d40fDFc85fb21327'  # SatoriHub on Base (Lite's base_config)
-
-
-def test_a_staked_wallet_cant_fund_a_channel_said_in_plain_words(fork):
-    """A wallet staked with its neuron (delegatePredictionPower to the alias): SATORI's transfer lock."""
-    from eth_account import Account
-    from satorilib.chain.channels import HOOK_GAS, ChannelError, PaymentChannels
-
-    wallet, alias = Account.create(), Account.create()
-    _fund(fork, wallet.address, satori=SATORI)
-    hub = fork.contract(HUB, [{'name': 'delegatePredictionPower', 'type': 'function', 'stateMutability': 'nonpayable',
-                               'inputs': [{'name': 'delegate', 'type': 'address'}], 'outputs': []}])
-    fork.send(hub.functions.delegatePredictionPower(alias.address), private_key=wallet.key.to_0x_hex(),
-              gas_pad=HOOK_GAS)
-    chans = PaymentChannels(fork, CHAIN, TOKEN)
-    assert chans._lock_state(wallet.address)[0] == 2 ** 24 - 1
-    before = fork.w3.eth.get_transaction_count(wallet.address)
-    with pytest.raises(ChannelError, match="Your wallet is staked with this neuron, so it can't send SATORI: "
-                                           "a channel needs SATORI the wallet can send."):
-        chans.open_channel(wallet.key.to_0x_hex(), alias.address, Account.create().address, 10 ** 15)
-    assert fork.w3.eth.get_transaction_count(wallet.address) == before  # nothing sent

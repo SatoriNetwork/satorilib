@@ -12,8 +12,7 @@ import pytest
 from satorilib.chain import channels as pc
 from satorilib.chain.channels import (
     ADDRESS, ChannelError, PaymentChannels, binding_signer, binding_text, channel_error_text,
-    channel_id_of, due_of, lock_error, recover_voucher_signer, sign_binding, sign_voucher,
-    transfer_lock, verify_voucher, voucher_digest,
+    channel_id_of, due_of, recover_voucher_signer, sign_binding, sign_voucher, verify_voucher, voucher_digest,
 )
 
 FIX = Path(__file__).parent / 'fixtures'
@@ -93,18 +92,6 @@ def test_the_binding_is_the_identitys_eip191_signature_of_the_channel_and_nostr_
     assert binding_signer(CH, b['nostr'], None) is None
 
 
-def test_the_transfer_lock_in_plain_words():
-    assert transfer_lock(0, 20747) == {'locked': False, 'indefinite': False, 'until_round': None, 'free_at': None}
-    assert lock_error(transfer_lock(20746, 20747)) is None  # ended
-    staked = lock_error(transfer_lock(2 ** 24 - 1, 20747))
-    assert str(staked) == ("Your wallet is staked with this neuron, so it can't send SATORI: "
-                           "a channel needs SATORI the wallet can send.")
-    assert staked.reason == 'Locked'
-    after = lock_error(transfer_lock(20747, 20747))
-    assert str(after) == ("Your wallet's SATORI can't be sent until Oct 22, 00:00 UTC (round 20748): "
-                          "a channel needs SATORI the wallet can send.")
-
-
 def test_contract_errors_in_plain_words():
     from eth_utils import keccak
 
@@ -118,8 +105,6 @@ def test_contract_errors_in_plain_words():
 
     assert channel_error_text(err('CloseNotReady()')) == "The waiting period after the close request hasn't ended yet."
     assert channel_error_text(err('NotPayerOrPayee()')) == "Only the buyer's or the seller's wallet can do that."
-    assert channel_error_text(err('Locked()')) == ("The wallet's SATORI can't be sent now: it is staked, "
-                                                   "or it predicted by hand this round or the last.")
     assert channel_error_text(err('ERC20InsufficientBalance(address,uint256,uint256)', '00' * 96)) == 'Not enough SATORI in the wallet.'
     assert channel_error_text(err('HookFailedWithoutReason()')) == 'The transaction ran out of gas; try again.'
     assert channel_error_text(ChannelError('as it is')) == 'as it is'
@@ -222,13 +207,3 @@ def test_read_channel():
     assert (ch['grace'], ch['payout'], ch['grace_ends_at']) == (3 * 86400, '0x' + '5' * 40, 1_792_100_000 + 3 * 86400)
     client._contract.held[CH] = (ZERO, 0, ZERO, 0, ZERO, 0, False, ZERO)
     assert chans.read_channel(CH) is None
-
-
-def test_a_staked_wallet_is_refused_before_anything_is_signed_or_sent():
-    client = _Client(_Contract({}))
-    chans = PaymentChannels(client, CHAIN, token='0x' + '4' * 40)
-    chans._lock_state = lambda wallet: (2 ** 24 - 1, 20747)
-    chans._permit = lambda *a: pytest.fail('signed a permit')
-    with pytest.raises(ChannelError, match="Your wallet is staked with this neuron, so it can't send SATORI"):
-        chans.open_channel(KEY, SIGNER, '0x' + '2' * 40, 100)
-    assert client.sent == []
