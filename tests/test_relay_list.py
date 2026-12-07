@@ -90,3 +90,31 @@ def test_a_failed_history_call_is_told_from_a_stream_with_nothing(monkeypatch):
     assert client.observationsHistory('uuid-1') == []
     assert client.observationsHistory('uuid-1') is None
     assert client.observationsHistory('uuid-1') is None        # the third call raises
+
+
+def test_inputs_are_reported_with_the_neurons_login():
+    sent = []
+
+    def call(function, endpoint, payload=None, raiseForStatus=True, **kwargs):
+        sent.append((function.__name__, endpoint, payload, raiseForStatus))
+        return SimpleNamespace(status_code=200, json=lambda: {"stored": {"btc": ["gold"], "eth": []}})
+
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client._makeAuthenticatedCall = call
+    assert client.reportInputs({"btc": ["gold", "nothing"], "eth": []}) == {"btc": ["gold"], "eth": []}
+    assert sent == [("post", "/api/v1/inputs/report", '{"btc": ["gold", "nothing"], "eth": []}', False)]
+
+
+def test_a_report_central_did_not_take_is_none():
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    for answer in (SimpleNamespace(status_code=404, json=lambda: {"detail": "Not Found"}),      # an older central
+                   SimpleNamespace(status_code=422, json=lambda: {"detail": "no"}),
+                   SimpleNamespace(status_code=200, json=lambda: ["not", "an", "answer"]),
+                   SimpleNamespace(status_code=200, json=lambda: {"stored": None})):
+        client._makeAuthenticatedCall = lambda function, endpoint, answer=answer, **kwargs: answer
+        assert client.reportInputs({"btc": ["gold"]}) is None
+
+    def down(function, endpoint, **kwargs):
+        raise ConnectionError("central down")
+    client._makeAuthenticatedCall = down
+    assert client.reportInputs({"btc": ["gold"]}) is None

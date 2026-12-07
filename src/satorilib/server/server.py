@@ -435,6 +435,26 @@ class SatoriServerClient(object):
                 'unable to set reward address; try again Later.', e, color='yellow')
             return False, ''
 
+    def reportInputs(self, uses: dict) -> Union[dict, None]:
+        """Tell central the streams this neuron's models take as inputs,
+        {stream name: [input stream names]} (an empty list: none any more),
+        with the neuron's login (POST /api/v1/inputs/report). Returns what
+        central stored, {stream: [inputs]}; None where the call failed or
+        central does not know the call (an older central)."""
+        try:
+            response = self._makeAuthenticatedCall(
+                function=requests.post,
+                endpoint='/api/v1/inputs/report',
+                payload=json.dumps(uses),
+                raiseForStatus=False)
+            if response.status_code != 200:
+                return None
+            stored = response.json().get('stored')
+            return stored if isinstance(stored, dict) else None
+        except Exception as e:
+            logging.warning(f'inputs not reported to central: {e}', color='yellow')
+            return None
+
     def publish(
         self,
         topic: str,
