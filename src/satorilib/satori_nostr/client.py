@@ -58,6 +58,7 @@ from .models import (
     KIND_BOUNTY_ANNOUNCE,
     KIND_PREDICTION,
     KIND_ACCESS_REQUEST,
+    KIND_STREAM_HISTORY,
     compute_stream_topic_tag,
 )
 from .dedupe import DedupeCache
@@ -870,6 +871,38 @@ class SatoriNostr:
             except Exception as e:
                 print(f"Error parsing datastream metadata: {e}")
         return found
+
+    async def publish_stream_history(self, d: str, content: str) -> str | None:
+        """Publish one event of a stream's history (KIND_STREAM_HISTORY),
+        which a relay stores and keeps the latest of: the stream's index
+        (d = the stream's name, content pack_history_index) or one piece
+        (d = name:window_seconds:window_number, content pack_history).
+        Returns the event id, None when no relay took it."""
+        builder = EventBuilder(Kind(KIND_STREAM_HISTORY), content).tags(
+            [Tag.parse(["d", d])])
+        signed = await self._send_public(builder)
+        return signed.id().to_hex() if signed is not None else None
+
+    async def get_stream_history(self, author: str, ds: list[str]) -> dict[str, str]:
+        """The stored history events (KIND_STREAM_HISTORY) of `author` with
+        these d tags, as {d: content}: indexes and pieces alike, read with
+        unpack_history_index and unpack_history.
+
+        Only what the relay sent in time is returned (one request, 10 s):
+        a d that is missing was not received, which does not say the relay
+        lacks it. An event that `author` did not sign is left out, so the
+        content can be trusted as the publisher's whichever relay sent it."""
+        events = await self._fetch_latest_by_coordinate(
+            KIND_STREAM_HISTORY, [(author, d) for d in ds])
+        history = {}
+        for (_, d), event in events.items():
+            try:
+                signed = event.verify()
+            except Exception:
+                signed = False
+            if signed:
+                history[d] = event.content()
+        return history
 
     async def subscribe_datastream(
         self,

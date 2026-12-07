@@ -19,6 +19,7 @@ from .models import (
     KIND_SUBSCRIPTION_ANNOUNCE,
     KIND_PAYMENT,
     KIND_ACCESS_REQUEST,
+    KIND_STREAM_HISTORY,
     CADENCE_REALTIME,
     CADENCE_MINUTE,
     CADENCE_5MIN,
@@ -27,6 +28,10 @@ from .models import (
     CADENCE_WEEKLY,
     CADENCE_IRREGULAR,
     compute_stream_topic_tag,
+    pack_history,
+    unpack_history,
+    pack_history_index,
+    unpack_history_index,
 )
 from .dedupe import DedupeCache
 from .encryption import (
@@ -63,6 +68,7 @@ __all__ = [
     "KIND_SUBSCRIPTION_ANNOUNCE",
     "KIND_PAYMENT",
     "KIND_ACCESS_REQUEST",
+    "KIND_STREAM_HISTORY",
 
     # Cadence Constants
     "CADENCE_REALTIME",
@@ -75,6 +81,10 @@ __all__ = [
 
     # Functions
     "compute_stream_topic_tag",
+    "pack_history",
+    "unpack_history",
+    "pack_history_index",
+    "unpack_history_index",
 
     # Utilities
     "DedupeCache",

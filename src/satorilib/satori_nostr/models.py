@@ -2,10 +2,13 @@
 
 Models for datastream pub/sub with micropayments over Nostr.
 """
+import base64
 import hashlib
 import json
+import math
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, asdict, fields
 from typing import Any
 
@@ -571,6 +574,7 @@ KIND_CHANNEL_SETTLED = 34606        # Channel settlement notification (parameter
 KIND_BOUNTY_ANNOUNCE = 34607        # Bounty announcement (parameterized replaceable, d=stream_name:provider_pubkey:host_pubkey)
 KIND_PREDICTION = 34608             # Prediction submission (encrypted DM from predictor to host; parameterized replaceable, d=its bounty's: a relay keeps a predictor's latest per bounty)
 KIND_ACCESS_REQUEST = 34609         # Access request (encrypted DM from subscriber to producer for approval-gated streams; parameterized replaceable, d=stream_name:producer_pubkey)
+KIND_STREAM_HISTORY = 34610         # A stream's past, stored on relays by its publisher (parameterized replaceable). d=stream_name: the index, {piece d: its row count}. d=stream_name:window_seconds:window_number: one piece, its rows packed (pack_history)
 
 
 # Standard cadence values (in seconds)
@@ -581,6 +585,46 @@ CADENCE_HOURLY = 3600      # Every hour (recommended for most use cases)
 CADENCE_DAILY = 86400      # Every day (sparse data, summaries)
 CADENCE_WEEKLY = 604800    # Every week (reports, aggregations)
 CADENCE_IRREGULAR = None   # No fixed schedule (event-driven, news, alerts)
+
+
+HISTORY_MAX_UNPACKED = 4 * 1024 * 1024    # bytes a history piece may unpack to: a larger one is not read
+
+
+def pack_history(rows) -> str:
+    """The content of a history piece (KIND_STREAM_HISTORY): rows of
+    (unix seconds, value), as JSON [[epoch, value], ...], zlib, base64
+    (the format of satorilib.utils.compression.compress)."""
+    plain = json.dumps([[epoch, value] for epoch, value in rows], separators=(',', ':'))
+    return base64.b64encode(zlib.compress(plain.encode('utf-8'))).decode('ascii')
+
+
+def unpack_history(content: str) -> list[tuple[float, float]]:
+    """The rows of a history piece's content, as [(epoch, value), ...] in
+    the order given. [] for anything that is not one: not packed, larger
+    than HISTORY_MAX_UNPACKED, or with a row that is not two finite numbers."""
+    try:
+        unpacker = zlib.decompressobj()
+        plain = unpacker.decompress(base64.b64decode(content, validate=True), HISTORY_MAX_UNPACKED)
+        if unpacker.unconsumed_tail:
+            return []
+        rows = [(float(epoch), float(value)) for epoch, value in json.loads(plain)]
+    except Exception:
+        return []
+    return rows if all(math.isfinite(e) and math.isfinite(v) for e, v in rows) else []
+
+
+def pack_history_index(counts: dict) -> str:
+    """The content of a stream's history index: {piece d: its row count}."""
+    return json.dumps({str(d): int(n) for d, n in counts.items()}, sort_keys=True, separators=(',', ':'))
+
+
+def unpack_history_index(content: str) -> dict[str, int]:
+    """{piece d: its row count} of an index's content. {} for anything else."""
+    try:
+        counts = json.loads(content)
+        return {str(d): int(n) for d, n in counts.items()} if isinstance(counts, dict) else {}
+    except Exception:
+        return {}
 
 
 def compute_stream_topic_tag(stream_name: str) -> str:
