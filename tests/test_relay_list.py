@@ -63,3 +63,30 @@ def test_relay_config_is_asked_with_the_neurons_key(monkeypatch):
     assert asked == [('https://central.example/api/v1/peer/relay-config', {'for': 'ab' * 32}),
                      ('https://central.example/api/v1/peer/relay-config', None),
                      ('https://central.example/api/v1/peer/relay-config', None)]
+
+
+def test_observation_history_asks_for_what_is_after_or_before_a_time(monkeypatch):
+    from satorilib.server import server
+    asked = []
+
+    def get(url, params=None, timeout=None):
+        asked.append(params)
+        return SimpleNamespace(ok=True, json=lambda: [])
+    monkeypatch.setattr(server.requests, 'get', get)
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client.url = 'https://central.example'
+    client.getObservationsHistory('uuid-1', before=1796054401.0)
+    client.getObservationsHistory('uuid-1', limit=50, since=1796050000.0)
+    assert asked == [{'stream_uuid': 'uuid-1', 'limit': 1000, 'before': 1796054401.0},
+                     {'stream_uuid': 'uuid-1', 'limit': 50, 'since': 1796050000.0}]
+
+
+def test_a_failed_history_call_is_told_from_a_stream_with_nothing(monkeypatch):
+    from satorilib.server import server
+    answers = iter([SimpleNamespace(ok=True, json=lambda: []), SimpleNamespace(ok=False, status_code=500)])
+    monkeypatch.setattr(server.requests, 'get', lambda url, params=None, timeout=None: next(answers))
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client.url = 'https://central.example'
+    assert client.observationsHistory('uuid-1') == []
+    assert client.observationsHistory('uuid-1') is None
+    assert client.observationsHistory('uuid-1') is None        # the third call raises
