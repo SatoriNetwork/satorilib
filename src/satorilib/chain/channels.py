@@ -19,7 +19,6 @@ setPayout) are the browser app's; a channel's grace period is read from it (getT
 """
 import os
 import time
-from datetime import datetime, timezone
 
 from eth_abi import encode
 from eth_account import Account
@@ -40,8 +39,6 @@ PERMIT_S = 3600  # a permit's deadline: chain time + 1 h
 ZERO = '0x' + '0' * 40
 _N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141  # secp256k1's order
 _HALF_N = _N >> 1  # OpenZeppelin's ECDSA refuses s above it (the malleable twin)
-_INDEFINITE = 2 ** 24 - 1  # transferLockedUntil while staked
-_ROUND_S = 86400
 
 _CHANNEL = [
     {'name': 'payer', 'type': 'address'}, {'name': 'deposit', 'type': 'uint96'},
@@ -86,8 +83,6 @@ TOKEN_ABI = [
                              {'name': 'version', 'type': 'string'}, {'name': 'chainId', 'type': 'uint256'},
                              {'name': 'verifyingContract', 'type': 'address'}, {'name': 'salt', 'type': 'bytes32'},
                              {'name': 'extensions', 'type': 'uint256[]'}], view=True),
-    _fn('transferLockedUntil', [('user', 'address')], [{'name': '', 'type': 'uint24'}], view=True),
-    _fn('getCurrentRound', [], [{'name': '', 'type': 'uint256'}], view=True),
 ]
 
 
@@ -114,7 +109,6 @@ PLAIN = {
     'CloseNotReady': "The waiting period after the close request hasn't ended yet.",
     'UnsupportedToken': "The token takes a fee on transfer, which channels can't hold.",
     'SafeERC20FailedOperation': 'The token refused the transfer.',
-    'Locked': "The wallet's SATORI can't be sent now: it is staked, or it predicted by hand this round or the last.",
     'ERC20InsufficientBalance': 'Not enough SATORI in the wallet.',
     'ERC20InsufficientAllowance': "The channel contract wasn't allowed to take the deposit.",
     'HookFailedWithoutReason': 'The transaction ran out of gas; try again.',
@@ -268,30 +262,6 @@ def binding_signer(channel_id, nostr_pubkey, binding):
         return None
 
 
-def transfer_lock(locked_until, round_) -> dict:
-    """SATORI's transfer rule: blocked while `locked_until != 0 and locked_until >= round`; free from round
-    locked_until + 1, at its 00:00 UTC."""
-    locked = locked_until != 0 and locked_until >= round_
-    indefinite = locked and locked_until >= _INDEFINITE
-    finite = locked and not indefinite
-    return {'locked': locked, 'indefinite': indefinite, 'until_round': locked_until if finite else None,
-            'free_at': (locked_until + 1) * _ROUND_S if finite else None}
-
-
-def _fmt_utc(s) -> str:
-    d = datetime.fromtimestamp(s, timezone.utc)
-    return f'{d:%b} {d.day}, {d:%H:%M} UTC'
-
-
-def lock_error(lock):
-    """SATORI's transfer lock in plain words (a funded channel needs SATORI the wallet can send), or None."""
-    if not lock['locked']:
-        return None
-    why = ("Your wallet is staked with this neuron, so it can't send SATORI" if lock['indefinite']
-           else f"Your wallet's SATORI can't be sent until {_fmt_utc(lock['free_at'])} (round {lock['until_round'] + 1})")
-    return ChannelError(f'{why}: a channel needs SATORI the wallet can send.', reason='Locked')
-
-
 class PaymentChannels:
     """The channel contract's reads and writes over satorilib's EvmClient. Writes are padded by HOOK_GAS
     (settleMany by PAYMENT_GAS more per payment) and raise ChannelError in plain words."""
@@ -327,11 +297,6 @@ class PaymentChannels:
                 'deposit': int(deposit), 'settled': int(settled), 'close_requested_at': asked or None,
                 'closed': bool(closed), 'grace': grace, 'payout': payout,
                 'grace_ends_at': asked + grace if asked else None}
-
-    def _lock_state(self, wallet):
-        t = self._erc20()
-        return (int(t.functions.transferLockedUntil(to_checksum_address(wallet)).call()),
-                int(t.functions.getCurrentRound().call()))
 
     def _permit(self, account, value):
         """An ERC-2612 permit for `value` to the channel contract, signed by the wallet; None when the token has
@@ -396,8 +361,8 @@ class PaymentChannels:
 
     def open_channel(self, wallet_key, alias_address, payee, deposit, salt=None) -> dict:
         """The wallet opens a channel to `payee` (the seller's wallet) with `deposit` of SATORI: payer = the wallet,
-        signer = the alias. SATORI's transfer lock first, before anything is signed; then one openWithPermit,
-        or for a token without a permit approve, then open. → {id, hash, permit, approve?}"""
+        signer = the alias. One openWithPermit, or for a token without a permit approve, then open.
+        → {id, hash, permit, approve?}"""
         try:
             _amount(deposit, 'The deposit', positive=True)
             account = Account.from_key(wallet_key)
@@ -405,9 +370,6 @@ class PaymentChannels:
             payee, token = to_checksum_address(payee), to_checksum_address(self.token)
             salt = salt or new_salt()
             cid = channel_id_of(payer, payee, token, signer, salt)
-            err = lock_error(transfer_lock(*self._lock_state(payer)))
-            if err:
-                raise err
             permit = self._permit(account, deposit)
             fns = self.contract.functions
             if permit:
