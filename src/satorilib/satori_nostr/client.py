@@ -77,6 +77,10 @@ from .encryption import (
 # per REQ.
 DISCOVERY_PAGE_SIZE = 500
 FILTER_CHUNK_SIZE = 200
+# A relay drops a request above its message size limit without a word
+# (strfry: 128 KB by default), and the reader then waits out its timeout
+# for nothing. Requests of many names are kept well below it.
+REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
 
 
@@ -817,23 +821,34 @@ class SatoriNostr:
         by_author: dict[str, list[str]] = {}
         for author, name in dict.fromkeys(pairs):
             by_author.setdefault(author, []).append(name)
-        filters = []
+        # One request holds filters up to FILTER_CHUNK_SIZE of them and
+        # REQUEST_BYTE_LIMIT of text, whichever comes first.
+        requests: list[list[Filter]] = [[]]
+        size = 0
         for author, names in by_author.items():
             pubkey = PublicKey.parse(author)
             for i in range(0, len(names), DISCOVERY_PAGE_SIZE):
                 chunk = names[i:i + DISCOVERY_PAGE_SIZE]
-                filters.append(
+                cost = 150 + sum(len(name.encode()) + 3 for name in chunk)
+                if requests[-1] and (
+                        len(requests[-1]) >= FILTER_CHUNK_SIZE
+                        or size + cost > REQUEST_BYTE_LIMIT):
+                    requests.append([])
+                    size = 0
+                requests[-1].append(
                     Filter()
                     .kind(Kind(kind))
                     .authors([pubkey])
                     .identifiers(chunk)
                     .limit(len(chunk)))
+                size += cost
         wanted = set(pairs)
         latest: dict[tuple[str, str], Event] = {}
-        for i in range(0, len(filters), FILTER_CHUNK_SIZE):
+        for filters in requests:
+            if not filters:
+                continue
             events = await self._client.fetch_events(
-                ReqTarget.auto(filters[i:i + FILTER_CHUNK_SIZE]),
-                timedelta(seconds=10))
+                ReqTarget.auto(filters), timedelta(seconds=10))
             for event in events:
                 key = (event.author().to_hex(), _d_tag(event))
                 if key not in wanted:
