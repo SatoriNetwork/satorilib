@@ -184,3 +184,15 @@ def test_checkin_registers_before_a_wallet_exists(alias):
         client.checkin(nostrPubkey=NOSTR)
     assert post.call_count == 1
     assert post.call_args.kwargs["headers"]["alias-pubkey"] == alias.pubkey
+
+
+def test_checkin_says_whether_central_took_the_registration(alias):
+    client = SatoriServerClient(alias=alias, url=CENTRAL)
+    with patch("satorilib.server.server.requests.post",
+               return_value=_answer({"success": True, "wallet_address": None})), \
+            patch.object(client, "_getChallenge", return_value="c"):
+        assert client.checkin(nostrPubkey=NOSTR)["registered"] is True
+    # central unreachable: the answer still comes, and says so
+    with patch("satorilib.server.server.requests.post", side_effect=OSError("no route")), \
+            patch.object(client, "_getChallenge", return_value="c"):
+        assert client.checkin(nostrPubkey=NOSTR)["registered"] is False

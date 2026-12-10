@@ -284,15 +284,19 @@ class SatoriServerClient(object):
         """Check in with central: register the alias (with the wallet's link when given).
 
         The answer carries walletAddress (the linked wallet's Base address, or
-        None) and walletLinkError (why a sent link was refused, or None).
+        None), walletLinkError (why a sent link was refused, or None) and
+        registered (False when central could not be reached or refused the
+        registration: the caller tries again).
         """
         challenge = self._getChallenge()
         answer = {}
+        registered = False
         try:
             answer = self.register(
                 walletLink=walletLink,
                 nostrPubkey=nostrPubkey,
                 version=version) or {}
+            registered = True
             if answer.get('wallet_link_error'):
                 logging.warning(
                     f"the Satori Network did not accept the wallet's link: "
@@ -305,6 +309,7 @@ class SatoriServerClient(object):
                 'accepting': False,
                 'rewardaddress': None,
             },
+            'registered': registered,
             'walletAddress': answer.get('wallet_address'),
             'walletLinkError': answer.get('wallet_link_error'),
             'key': challenge,
