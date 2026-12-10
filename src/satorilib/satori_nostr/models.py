@@ -320,6 +320,11 @@ class SatoriNostrConfig:
     # follow. True (the default) follows every public observation on the
     # relay from the first moment, which a caller then narrows.
     follow_public: bool = True
+    # False: the subscription for events addressed to us leaves out the
+    # Evrmore channel events (34604 to 34606) and bounty predictions (34608),
+    # for a caller that reads none of them; unread they would pile up in
+    # their queues.
+    channels_and_bounties: bool = True
 
 
 @dataclass

@@ -1583,16 +1583,21 @@ class SatoriNostr:
         unless config.follow_public is off) all public observations and
         commitment tombstones."""
         # Events addressed to us carry our pubkey in a `p` tag.
-        personal_filter = Filter().kinds([
-            Kind(KIND_DATASTREAM_DATA),
-            Kind(KIND_SUBSCRIPTION_ANNOUNCE),
-            Kind(KIND_PAYMENT),
-            Kind(KIND_CHANNEL_COMMITMENT),
-            Kind(KIND_CHANNEL_OPEN),
-            Kind(KIND_CHANNEL_SETTLED),
-            Kind(KIND_PREDICTION),
-            Kind(KIND_ACCESS_REQUEST),
-        ]).pubkey(self._keys.public_key())
+        kinds = [
+            KIND_DATASTREAM_DATA,
+            KIND_SUBSCRIPTION_ANNOUNCE,
+            KIND_PAYMENT,
+            KIND_ACCESS_REQUEST,
+        ]
+        if self.config.channels_and_bounties:
+            kinds += [
+                KIND_CHANNEL_COMMITMENT,
+                KIND_CHANNEL_OPEN,
+                KIND_CHANNEL_SETTLED,
+                KIND_PREDICTION,
+            ]
+        personal_filter = Filter().kinds(
+            [Kind(k) for k in kinds]).pubkey(self._keys.public_key())
         # 0.45 takes a ReqTarget rather than a bare Filter, so a subscription can
         # say WHICH relays it is for. `auto` keeps the previous behaviour: send
         # it to every connected relay.

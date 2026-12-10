@@ -118,6 +118,32 @@ class TestIncomingPredictions:
             await host.stop()
 
     @pytest.mark.asyncio
+    async def test_a_client_that_reads_no_bounties_is_sent_none(self, provider_keys, relay_url):
+        """channels_and_bounties off: the relay is not asked for predictions
+        (nor channel events) addressed to us, so none pile up unread."""
+        predictor = SatoriNostr(make_config(Keys.generate(), relay_url))
+        host_keys = Keys.generate()
+        host = SatoriNostr(SatoriNostrConfig(
+            keys=host_keys.secret_key().to_hex(), relay_urls=[relay_url],
+            channels_and_bounties=False))
+        await predictor.start()
+        await host.start()
+        try:
+            await predictor.submit_prediction(
+                stream_name='btc-price-usd',
+                stream_provider_pubkey=provider_keys.public_key().to_hex(),
+                host_pubkey=host_keys.public_key().to_hex(),
+                seq_num=42,
+                predicted_value=67450.25,
+                predictor_alias_pubkey='predictor_wallet_01',
+            )
+            await asyncio.sleep(0.5)
+            assert host._prediction_queue.empty()
+        finally:
+            await predictor.stop()
+            await host.stop()
+
+    @pytest.mark.asyncio
     async def test_predictor_is_the_author(self, provider_keys, relay_url):
         """A prediction that names a key other than its event's author is dropped."""
         predictor_keys = Keys.generate()
