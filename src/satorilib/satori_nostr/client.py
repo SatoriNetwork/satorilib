@@ -771,8 +771,15 @@ class SatoriNostr:
                     tag_values = [t.to_vec() for t in event.tags()]
                     if ["status", "deleted"] in tag_values:
                         continue
-                    datastreams.append(
-                        DatastreamMetadata.from_json(event.content()))
+                    metadata = DatastreamMetadata.from_json(event.content())
+                    # The content is only what its author typed: a listing
+                    # that names another publisher, or another stream than
+                    # the one it is filed under, is forged (it could carry
+                    # its own price and payee for somebody else's stream).
+                    if (metadata.nostr_pubkey != coord[0]
+                            or metadata.stream_name != coord[1]):
+                        continue
+                    datastreams.append(metadata)
                 except Exception as e:
                     print(f"Error parsing datastream metadata: {e}")
                 if limit and len(datastreams) >= limit:

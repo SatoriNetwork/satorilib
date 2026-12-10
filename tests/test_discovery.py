@@ -129,6 +129,36 @@ class TestDiscoverPagination:
         assert [s.stream_name for s in streams] == ["live"]
         assert streams[0].created_at == now - 10
 
+    @pytest.mark.asyncio
+    async def test_a_listing_that_names_another_publisher_or_stream_is_left_out(
+            self, capped_relay):
+        """The content is only what its author typed. A forger signs with
+        their own key a listing that names the real publisher (with their
+        own price) or files it under another stream's name."""
+        honest, forger = Keys.generate(), Keys.generate()
+        now = int(time.time())
+        capped_relay.events.append(announcement(honest, "gold", now - 50))
+        # the real publisher's name inside, the forger's signature outside
+        forged = json.loads(announcement(honest, "gold", now - 5)["content"])
+        forged["price_per_obs"] = 999
+        capped_relay.events.append(signed_event(
+            forger, KIND_DATASTREAM_ANNOUNCE, json.dumps(forged),
+            [["d", "gold"], ["satori", "datastream"]], now - 5))
+        # the forger's own key inside, but filed under another name
+        other = json.loads(announcement(forger, "silver", now - 4)["content"])
+        capped_relay.events.append(signed_event(
+            forger, KIND_DATASTREAM_ANNOUNCE, json.dumps(other),
+            [["d", "copper"], ["satori", "datastream"]], now - 4))
+
+        client = await started_client(capped_relay.url)
+        try:
+            streams = await client.discover_datastreams(limit=None)
+        finally:
+            await client.stop()
+
+        assert [(s.stream_name, s.nostr_pubkey, s.price_per_obs) for s in streams] == [
+            ("gold", honest.public_key().to_hex(), 0)]
+
 
 def observation(keys: Keys, stream_name: str, created_at: int,
                 value: str = "1") -> dict:
