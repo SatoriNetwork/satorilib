@@ -52,6 +52,8 @@ from .encryption import (
     decrypt_json,
     encrypt_observation,
     decrypt_observation,
+    decrypt_nip44,
+    is_nip04,
     encrypt_payment,
     decrypt_payment,
     EncryptionError,
@@ -1226,6 +1228,8 @@ class SatoriNostr:
 
         Free streams: content is plaintext JSON (full DatastreamObservation).
         Paid streams: metadata in plaintext tags, only value encrypted in content.
+        Private streams (Ingest's): no p tag and the whole DatastreamObservation
+        NIP-44 encrypted in content, to us, by its author.
         """
         try:
             sender_pubkey = event.author()
@@ -1252,20 +1256,29 @@ class SatoriNostr:
                 p_tag = tag_map.get("p", "")
                 if p_tag and p_tag != self._keys.public_key().to_hex():
                     return
-                # Decrypt value, reconstruct from tags
-                stream_name = tag_map.get("stream") or tag_map.get("d", "")
-                seq_num = int(tag_map.get("seq", 0))
-                timestamp = int(tag_map.get("timestamp", 0))
-                if not stream_name:
-                    return
-                value_str = decrypt_observation(content, sender_pubkey, self._keys)
-                observation = DatastreamObservation(
-                    stream_name=stream_name,
-                    timestamp=timestamp,
-                    value=value_str,
-                    seq_num=seq_num,
-                )
-                paid = p_tag == self._keys.public_key().to_hex()
+                if not p_tag and not is_nip04(content):
+                    # A private stream (Ingest's, central ingest/SPEC.md part
+                    # 3): NIP-44 from its author, no p tag, the whole
+                    # DatastreamObservation inside. NIP-44 opens only for the
+                    # author's key and ours, so another neuron's event fails
+                    # here and is dropped. Not a purchase: paid stays False.
+                    observation = DatastreamObservation.from_json(
+                        decrypt_nip44(content, sender_pubkey, self._keys))
+                else:
+                    # Decrypt value, reconstruct from tags
+                    stream_name = tag_map.get("stream") or tag_map.get("d", "")
+                    seq_num = int(tag_map.get("seq", 0))
+                    timestamp = int(tag_map.get("timestamp", 0))
+                    if not stream_name:
+                        return
+                    value_str = decrypt_observation(content, sender_pubkey, self._keys)
+                    observation = DatastreamObservation(
+                        stream_name=stream_name,
+                        timestamp=timestamp,
+                        value=value_str,
+                        seq_num=seq_num,
+                    )
+                    paid = p_tag == self._keys.public_key().to_hex()
 
             inbound = InboundObservation(
                 stream_name=observation.stream_name,

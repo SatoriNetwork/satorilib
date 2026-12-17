@@ -1,4 +1,5 @@
-"""Encryption and decryption for Satori Nostr messages using NIP-04.
+"""Encryption and decryption for Satori Nostr messages using NIP-04, and
+NIP-44 for what is only read: an observation from Ingest (decrypt_nip44).
 
 This module provides simple wrappers around nostr-sdk's encryption
 to work with JSON-serialized data.
@@ -6,7 +7,7 @@ to work with JSON-serialized data.
 Note: Currently uses NIP-04 encryption for simplicity. Can be upgraded
 to NIP-17/NIP-59 (gift-wrapped events) in the future if needed.
 """
-from nostr_sdk import Keys, PublicKey, nip04_encrypt, nip04_decrypt
+from nostr_sdk import Keys, PublicKey, nip04_encrypt, nip04_decrypt, nip44_decrypt
 
 
 class EncryptionError(Exception):
@@ -85,6 +86,31 @@ def decrypt_json(
 
     except Exception as e:
         raise EncryptionError(f"Failed to decrypt JSON: {e}") from e
+
+
+def is_nip04(encrypted: str) -> bool:
+    """Whether this ciphertext is NIP-04's, `<base64>?iv=<base64>`. NIP-44's
+    is one base64 string, which has no `?`."""
+    return "?iv=" in encrypted
+
+
+def decrypt_nip44(
+    encrypted: str, sender_pubkey: PublicKey, recipient_keys: Keys
+) -> str:
+    """Decrypt a NIP-44 (v2) payload, authenticated: it opens only with the
+    sender's public key and the recipient's secret key, and only as the
+    sender made it.
+
+    Raises:
+        EncryptionError: If decryption fails
+    """
+    try:
+        return nip44_decrypt(
+            recipient_keys.secret_key(), sender_pubkey, encrypted
+        )
+
+    except Exception as e:
+        raise EncryptionError(f"Failed to decrypt NIP-44: {e}") from e
 
 
 # Helper functions for encrypting/decrypting specific model types
