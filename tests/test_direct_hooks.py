@@ -357,6 +357,65 @@ class TestRecordHook:
 
 
 # =========================================================================
+# publish_event: an event someone else signed
+# =========================================================================
+
+class TestPublishEvent:
+    """The neuron's Direct signs its setup messages itself (kind 25050, with its own key and timestamps) and hands the signed
+    dict on: the client sends it to its relays as it is."""
+
+    @staticmethod
+    def signed_by(signer: Keys, to: Keys, content: str = "an answer") -> dict:
+        builder = EventBuilder(Kind(KIND_SIGNAL), content).tags([Tag.parse(["p", to.public_key().to_hex()])])
+        return json.loads(builder.finalize(signer).as_json())
+
+    @pytest.mark.asyncio
+    async def test_an_event_signed_elsewhere_reaches_the_relay_unchanged(self, relay, provider_keys):
+        signer = Keys.generate()
+        event = self.signed_by(signer, Keys.generate())
+        client = await started(provider_keys, relay)
+        try:
+            assert await client.publish_event(event) is True
+            [held] = relay.events
+            assert held == event  # id, signature, created_at, tags: as signed by the other key
+            assert held["pubkey"] == signer.public_key().to_hex() != provider_keys.public_key().to_hex()
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_go_to_the_record_hook(self, relay, provider_keys):
+        """The hook is for the public events this client signs; a setup message is neither public nor its own."""
+        seen = []
+        client = await started(provider_keys, relay, direct=True)
+        client.set_direct_hooks(record=seen.append)
+        try:
+            assert await client.publish_event(self.signed_by(Keys.generate(), Keys.generate())) is True
+            assert len(relay.events) == 1 and seen == []
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_false_when_no_relay_took_it(self, relay, provider_keys):
+        client = await started(provider_keys, relay)
+        try:
+            await relay.stop()
+            assert await client.publish_event(self.signed_by(Keys.generate(), Keys.generate())) is False
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_client_that_is_not_running_raises(self, relay, provider_keys):
+        event = self.signed_by(Keys.generate(), Keys.generate())
+        never = client_of(provider_keys, relay)
+        with pytest.raises(RuntimeError, match="Client not running"):
+            await never.publish_event(event)
+        stopped = await started(provider_keys, relay)
+        await stopped.stop()
+        with pytest.raises(RuntimeError, match="Client not running"):
+            await stopped.publish_event(event)
+
+
+# =========================================================================
 # which providers take links
 # =========================================================================
 

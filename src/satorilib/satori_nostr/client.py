@@ -290,6 +290,22 @@ class SatoriNostr:
         output = await self._client.send_event(signed)
         return signed if output.success else None
 
+    async def publish_event(self, event: dict) -> bool:
+        """Send an event someone else signed (NIP-01 dict) to our relays, as it is.
+
+        For a neuron's direct links: its Direct signs its own setup messages
+        (kind 25050) and hands the signed dict here, since this client holds
+        the relay connections. Nothing is signed or stamped, and the record
+        hook does not see it. True when a relay accepted it.
+
+        Raises:
+            RuntimeError: If client not running
+        """
+        if not self._running or not self._client:
+            raise RuntimeError("Client not running")
+        output = await self._client.send_event(Event.from_json(json.dumps(event)))
+        return bool(output.success)
+
     async def is_connected(self) -> bool:
         """True when a relay of this client is connected right now."""
         if not self._client:
