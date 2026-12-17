@@ -387,6 +387,19 @@ class SatoriServerClient(object):
             logging.warning(f'relay config fetch failed: {e}')
             return {}
 
+    def getIceServers(self) -> dict:
+        """The ICE servers a direct link (WebRTC, nostr over a data channel) opens
+        with: {ice_servers, ttl}, each server in RTCIceServer's shape (STUN, and
+        our TURN with a credential good for `ttl` seconds). Authenticated: the
+        credential is made for this login. Raises when central does not answer,
+        for the caller to keep its last list while that holds; nothing of the
+        answer is logged past the call's first 40 characters.
+        """
+        r = self._makeAuthenticatedCall(
+            function=requests.get,
+            endpoint='/api/v1/peer/ice')
+        return r.json()
+
     def mineToAddressStatus(self) -> Union[str, None]:
         ''' get reward address from central server using v1 API (no auth required) '''
         try:
