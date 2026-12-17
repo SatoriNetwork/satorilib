@@ -3,17 +3,12 @@ from satorilib.wallet.evrmore.scripts.mining.lock import (
     multiTime,
     multiTimeMultisig,
 )
-from satorilib.wallet.evrmore.scripts.channels.lock import (
-    paymentChannel,
-    paymentChannelExpiring,
-)
 from satorilib.wallet.evrmore.scripts.multisig.lock import (
     basicMultisig,
 )
 
 from satorilib.wallet.evrmore.scripts import (
     mining,
-    channels,
     multisig,
     p2pkh,
 )
@@ -21,7 +16,6 @@ from satorilib.wallet.evrmore.scripts import (
 
 __all__ = [
     "mining",
-    "channels",
     "multisig",
     "p2pkh",
 
@@ -29,7 +23,5 @@ __all__ = [
     "simpleTime",
     "multiTime",
     "multiTimeMultisig",
-    "paymentChannel",
-    "paymentChannelExpiring",
     "basicMultisig",
 ]

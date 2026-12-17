@@ -25,7 +25,6 @@ from nostr_sdk import (
     RelayStatus,
     RelayUrl,
     ReqTarget,
-    SingleLetterTag,
 )
 
 from .models import (
@@ -34,29 +33,15 @@ from .models import (
     DatastreamObservation,
     SubscriptionAnnouncement,
     PaymentNotification,
-    ChannelCommitment,
-    ChannelOpen,
-    ChannelSettlement,
-    BountyAnnouncement,
-    PredictionSubmission,
-    InboundPrediction,
     InboundObservation,
     InboundPayment,
     InboundSubscription,
-    InboundCommitment,
-    InboundChannelOpen,
-    InboundChannelSettlement,
     AccessRequest,
     InboundAccessRequest,
     KIND_DATASTREAM_ANNOUNCE,
     KIND_DATASTREAM_DATA,
     KIND_SUBSCRIPTION_ANNOUNCE,
     KIND_PAYMENT,
-    KIND_CHANNEL_COMMITMENT,
-    KIND_CHANNEL_OPEN,
-    KIND_CHANNEL_SETTLED,
-    KIND_BOUNTY_ANNOUNCE,
-    KIND_PREDICTION,
     KIND_ACCESS_REQUEST,
     KIND_STREAM_HISTORY,
     compute_stream_topic_tag,
@@ -166,14 +151,9 @@ class SatoriNostr:
         self._observation_queue: asyncio.Queue[InboundObservation] = asyncio.Queue()
         self._payment_queue: asyncio.Queue[InboundPayment] = asyncio.Queue()
         self._subscription_queue: asyncio.Queue[InboundSubscription] = asyncio.Queue()
-        self._commitment_queue: asyncio.Queue[InboundCommitment] = asyncio.Queue()
-        self._channel_open_queue: asyncio.Queue[InboundChannelOpen] = asyncio.Queue()
-        self._settlement_queue: asyncio.Queue[InboundChannelSettlement] = asyncio.Queue()
-        self._tombstone_queue: asyncio.Queue[str] = asyncio.Queue()  # p2sh_address strings
-        self._prediction_queue: asyncio.Queue[InboundPrediction] = asyncio.Queue()
         self._access_request_queue: asyncio.Queue[InboundAccessRequest] = asyncio.Queue()
 
-        # Authors whose public events (observations, commitment tombstones)
+        # Authors whose public events (observations)
         # this client follows; see set_followed_authors().
         self._followed = None
 
@@ -184,8 +164,6 @@ class SatoriNostr:
             "payments_sent": 0,
             "payments_received": 0,
             "subscriptions_announced": 0,
-            "commitments_sent": 0,
-            "commitments_received": 0,
         }
 
         # Background tasks
@@ -392,53 +370,6 @@ class SatoriNostr:
 
         return output.id().to_hex()
 
-    async def announce_bounty(self, bounty: BountyAnnouncement) -> str:
-        """Announce a prediction bounty (host).
-
-        Publishes bounty metadata as a kind 34607 parameterized replaceable
-        event. Re-publishing with the same d-tag replaces the previous announcement.
-
-        Args:
-            bounty: Bounty announcement to publish
-
-        Returns:
-            Event ID of the announcement
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        tags = [
-            Tag.parse(["d", bounty.d_tag()]),
-            Tag.parse(["satori", "bounty"]),
-            Tag.parse(["s", bounty.stream_name]),
-            Tag.parse(["p", bounty.stream_provider_pubkey]),
-        ]
-
-        builder = EventBuilder(
-            Kind(KIND_BOUNTY_ANNOUNCE),
-            bounty.to_json(),
-        ).tags(tags)
-
-        output = await self._send_builder(builder)
-        return output.id().to_hex()
-
-    async def close_bounty(self, bounty: BountyAnnouncement) -> str:
-        """Close a bounty by publishing an inactive replacement (host).
-
-        Args:
-            bounty: The bounty to close (active flag will be set False)
-
-        Returns:
-            Event ID of the closing event
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        return await self.announce_bounty(bounty.close())
-
     async def publish_relay_list(self, relay_urls: list[str]) -> str | None:
         """Publish a NIP-65 relay list metadata event (kind 10002).
 
@@ -464,133 +395,6 @@ class SatoriNostr:
         builder = EventBuilder(Kind(10002), "").tags(tags)
         output = await self._send_public(builder)
         return output.id().to_hex() if output else None
-
-    async def discover_bounties(
-        self,
-        stream_name: str | None = None,
-        active_only: bool = False,
-        limit: int = 100,
-    ) -> list[BountyAnnouncement]:
-        """Discover available prediction bounties (predictor/observer).
-
-        Queries relays for bounty announcements (kind 34607).
-
-        Args:
-            stream_name: Optional stream name to filter by
-            active_only: If True, only return bounties with active=True
-            limit: Maximum number of results
-
-        Returns:
-            List of BountyAnnouncement
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        filter_builder = Filter().kind(Kind(KIND_BOUNTY_ANNOUNCE)).limit(limit)
-        if stream_name:
-            # nostr-sdk 0.45 dropped the `Alphabet` enum and
-            # `SingleLetterTag.lowercase(...)`; a tag is now built from its byte.
-            # `ord("s")` is lowercase 's' by construction, which is what the old
-            # `Alphabet.S` + lowercase() pair spelled out.
-            filter_builder = filter_builder.custom_tag(
-                SingleLetterTag.from_byte(ord("s")), stream_name)
-
-        events = await self._client.fetch_events(
-            ReqTarget.auto([filter_builder]), timedelta(seconds=10))
-
-        # Deduplicate by d-tag keeping the latest event (parameterized replaceable).
-        # Use content timestamp so close() (which bumps timestamp by 1) always wins
-        # over the original even when both Nostr events share the same created_at second.
-        latest: dict[str, tuple[int, BountyAnnouncement]] = {}
-        for event in events:
-            try:
-                c = BountyAnnouncement.from_json(event.content())
-                d = c.d_tag()
-                ts = c.timestamp  # content timestamp, not Nostr event created_at
-                if d not in latest or ts > latest[d][0]:
-                    latest[d] = (ts, c)
-            except Exception as e:
-                print(f"Error parsing bounty announcement: {e}")
-
-        bounties = [c for _, c in latest.values()]
-        if active_only:
-            bounties = [c for c in bounties if c.active]
-        return bounties
-
-    async def submit_prediction(
-        self,
-        stream_name: str,
-        stream_provider_pubkey: str,
-        host_pubkey: str,
-        seq_num: int,
-        predicted_value: float,
-        predictor_alias_pubkey: str,
-    ) -> str:
-        """Submit a prediction to a bounty host (predictor).
-
-        Sends an encrypted DM (kind 34608, NIP-04) directly to the host.
-        Not broadcast publicly — only the host can decrypt it.
-
-        Args:
-            stream_name: Stream being predicted
-            stream_provider_pubkey: Producer of the stream
-            host_pubkey: Bounty host's Nostr pubkey
-            seq_num: Observation sequence number being predicted
-            predicted_value: The predictor's prediction
-            predictor_alias_pubkey: The predictor's alias pubkey, so the
-                host can open a payment channel and pay them
-
-        Returns:
-            Event ID
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        prediction = PredictionSubmission(
-            stream_name=stream_name,
-            stream_provider_pubkey=stream_provider_pubkey,
-            predictor_pubkey=self.pubkey(),
-            predictor_alias_pubkey=predictor_alias_pubkey,
-            seq_num=seq_num,
-            predicted_value=predicted_value,
-            timestamp=int(time.time()),
-        )
-
-        host_pk = PublicKey.parse(host_pubkey)
-        encrypted = encrypt_json(prediction.to_json(), host_pk, self._keys)
-
-        tags = [
-            # The bounty's d: a relay keeps one event a (kind, author, d), so
-            # without one a predictor's predictions to every host share a slot.
-            Tag.parse(["d", f"{stream_name}:{stream_provider_pubkey}:{host_pubkey}"]),
-            Tag.parse(["p", host_pubkey]),
-            Tag.parse(["s", stream_name]),
-            Tag.parse(["provider", stream_provider_pubkey]),
-            Tag.parse(["seq", str(seq_num)]),
-        ]
-
-        builder = EventBuilder(Kind(KIND_PREDICTION), encrypted).tags(tags)
-        output = await self._send_builder(builder)
-        return output.id().to_hex()
-
-    async def incoming_predictions(self) -> AsyncIterator['InboundPrediction']:
-        """Receive incoming prediction submissions (host).
-
-        Yields InboundPrediction as predictors submit them.
-        """
-        while True:
-            try:
-                pred = await asyncio.wait_for(
-                    self._prediction_queue.get(), timeout=1.0)
-                yield pred
-            except asyncio.TimeoutError:
-                continue
 
     async def publish_observation(
         self,
@@ -1020,7 +824,7 @@ class SatoriNostr:
         encrypted = encrypt_json(req.to_json(), producer_pk, self._keys)
 
         tags = [
-            # A slot a producer's stream, as a prediction has one a bounty.
+            # A slot a producer's stream.
             Tag.parse(["d", f"{stream_name}:{producer_pubkey}"]),
             Tag.parse(["p", producer_pubkey]),
             Tag.parse(["s", stream_name]),
@@ -1110,240 +914,6 @@ class SatoriNostr:
         self._stats["payments_sent"] += 1
 
         return output.id().to_hex()
-
-    # ========================================================================
-    # CHANNEL COMMITMENT APIs
-    # ========================================================================
-
-    async def publish_commitment(
-        self,
-        commitment: ChannelCommitment,
-        receiver_nostr_pubkey: str,
-    ) -> str:
-        """Publish a partial transaction for the receiver to complete (buyer/sender).
-
-        Publishes a kind 34604 parameterized replaceable event keyed by p2sh_address,
-        so the relay keeps only the latest commitment per channel. Tagged with the
-        receiver's Nostr pubkey so Nostr pushes it to them immediately.
-
-        Note: `commitment.receiver_pubkey` is the 33-byte alias pubkey used
-        to build the partial transaction; the Nostr `p` tag must be a 32-byte
-        x-only Nostr pubkey, which is a separate value and must be passed in.
-
-        Replaces Mantra's POST /channel/commitment.
-
-        Args:
-            commitment: The channel commitment containing the partial tx and sender sigs
-            receiver_nostr_pubkey: Receiver's Nostr pubkey (hex) for push routing
-
-        Returns:
-            Event ID of the published commitment
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        tags = [
-            Tag.parse(["d", commitment.p2sh_address]),       # Replaceable: latest per channel
-            Tag.parse(["p", receiver_nostr_pubkey]),         # Push to receiver (Nostr pubkey)
-            Tag.parse(["satori", "commitment"]),
-        ]
-        if commitment.stream_name:
-            tags.append(Tag.parse(["stream", commitment.stream_name]))
-
-        builder = EventBuilder(
-            Kind(KIND_CHANNEL_COMMITMENT),
-            commitment.to_json(),
-        ).tags(tags)
-
-        output = await self._send_builder(builder)
-        self._stats["commitments_sent"] += 1
-        return output.id().to_hex()
-
-    async def get_commitment(self, p2sh_address: str) -> ChannelCommitment | None:
-        """Fetch the latest commitment for a specific channel.
-
-        Replaces Mantra's GET /channel/commitment/:p2shAddress.
-
-        Args:
-            p2sh_address: The P2SH address identifying the channel
-
-        Returns:
-            The latest ChannelCommitment, or None if not found
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        filter_obj = (
-            Filter()
-            .kind(Kind(KIND_CHANNEL_COMMITMENT))
-            .identifier(p2sh_address)
-            .limit(1)
-        )
-
-        events = await self._client.fetch_events(
-            ReqTarget.auto([filter_obj]), timedelta(seconds=10))
-
-        if not events:
-            return None
-
-        try:
-            return ChannelCommitment.from_json(events[0].content())
-        except Exception as e:
-            print(f"Error parsing channel commitment: {e}")
-            return None
-
-    async def remove_commitment(self, p2sh_address: str) -> str:
-        """Signal that a channel commitment has been claimed and broadcast.
-
-        Publishes a tombstone event (same kind, same d-tag, empty content with
-        'claimed' tag) that replaces the pending commitment on the relay.
-
-        Replaces Mantra's DELETE /channel/commitment/:p2shAddress.
-
-        Args:
-            p2sh_address: The P2SH address identifying the channel
-
-        Returns:
-            Event ID of the tombstone event
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        tags = [
-            Tag.parse(["d", p2sh_address]),
-            Tag.parse(["action", "claimed"]),
-            Tag.parse(["satori", "commitment"]),
-        ]
-
-        builder = EventBuilder(
-            Kind(KIND_CHANNEL_COMMITMENT),
-            "",
-        ).tags(tags)
-
-        output = await self._send_builder(builder)
-        return output.id().to_hex()
-
-    async def publish_channel_open(
-        self,
-        channel_open: ChannelOpen,
-        receiver_nostr_pubkey: str,
-    ) -> str:
-        """Announce a new channel to the receiver via Nostr (sender side).
-
-        Publishes a kind 34605 parameterized replaceable event so the receiver
-        can save the channel to their DB and process future commitments.
-
-        Args:
-            channel_open: Channel metadata (alias pubkeys, redeem script, etc.)
-            receiver_nostr_pubkey: Receiver's Nostr pubkey (hex) for push routing
-
-        Returns:
-            Event ID of the announcement
-        """
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-
-        tags = [
-            Tag.parse(["d", channel_open.p2sh_address]),
-            Tag.parse(["p", receiver_nostr_pubkey]),
-            Tag.parse(["satori", "channel_open"]),
-        ]
-
-        builder = EventBuilder(
-            Kind(KIND_CHANNEL_OPEN),
-            channel_open.to_json(),
-        ).tags(tags)
-
-        output = await self._send_builder(builder)
-        return output.id().to_hex()
-
-    async def channel_opens(self) -> AsyncIterator[InboundChannelOpen]:
-        """Receive incoming channel open announcements (receiver side).
-
-        Yields channel open announcements pushed by senders in real time.
-
-        Yields:
-            InboundChannelOpen instances as they arrive
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running:
-            raise RuntimeError("Client not running")
-
-        while self._running:
-            try:
-                item = await asyncio.wait_for(
-                    self._channel_open_queue.get(), timeout=1.0)
-                yield item
-            except asyncio.TimeoutError:
-                continue
-
-    async def publish_settlement(
-        self,
-        settlement: ChannelSettlement,
-        sender_nostr_pubkey: str,
-    ) -> str:
-        """Notify the sender that a channel was claimed and provide new UTXO info."""
-        if not self._running or not self._client:
-            raise RuntimeError("Client not running")
-        tags = [
-            Tag.parse(["d", settlement.p2sh_address]),
-            Tag.parse(["p", sender_nostr_pubkey]),
-            Tag.parse(["satori", "settlement"]),
-        ]
-        builder = EventBuilder(
-            Kind(KIND_CHANNEL_SETTLED),
-            settlement.to_json(),
-        ).tags(tags)
-        output = await self._send_builder(builder)
-        return output.id().to_hex()
-
-    async def settlements(self) -> AsyncIterator[InboundChannelSettlement]:
-        """Receive incoming channel settlement notifications (sender side)."""
-        if not self._running:
-            raise RuntimeError("Client not running")
-        while self._running:
-            try:
-                item = await asyncio.wait_for(
-                    self._settlement_queue.get(), timeout=1.0)
-                yield item
-            except asyncio.TimeoutError:
-                continue
-
-    async def commitments(self) -> AsyncIterator[InboundCommitment]:
-        """Receive incoming channel commitments as they arrive (seller/receiver).
-
-        Yields commitments pushed by buyers in real time. No polling required —
-        Nostr delivers events tagged with this client's pubkey immediately.
-
-        Replaces Mantra's GET /channel/commitments/:receiverPubkey (polling).
-
-        Yields:
-            InboundCommitment instances as they arrive
-
-        Raises:
-            RuntimeError: If client not running
-        """
-        if not self._running:
-            raise RuntimeError("Client not running")
-
-        while self._running:
-            try:
-                commitment = await asyncio.wait_for(
-                    self._commitment_queue.get(), timeout=1.0)
-                yield commitment
-            except asyncio.TimeoutError:
-                continue
 
     # ========================================================================
     # CONSUMER APIs (async iteration)
@@ -1484,18 +1054,17 @@ class SatoriNostr:
     # ========================================================================
 
     async def set_followed_authors(self, pubkeys: list[str]) -> None:
-        """Follow public events from these authors: observations (34601)
-        and commitment tombstones (34604, which carry no `p` tag).
+        """Follow public events from these authors: observations (34601).
 
-        Pass the providers we subscribe to plus the receivers of channels we
-        fund. Replaces the previous set; an empty list stops following.
+        Pass the providers we subscribe to. Replaces the previous set; an
+        empty list stops following.
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
         pubkeys = sorted(set(pubkeys))
         await self._follow(("authors", pubkeys), [
             Filter()
-            .kinds([Kind(KIND_DATASTREAM_DATA), Kind(KIND_CHANNEL_COMMITMENT)])
+            .kind(Kind(KIND_DATASTREAM_DATA))
             .authors([PublicKey.parse(p)
                       for p in pubkeys[i:i + FILTER_CHUNK_SIZE]])
             for i in range(0, len(pubkeys), FILTER_CHUNK_SIZE)
@@ -1504,22 +1073,18 @@ class SatoriNostr:
     async def set_followed_streams(
         self,
         streams: list[tuple[str, str]],
-        commitment_authors: list[str] = (),
     ) -> None:
         """Follow these streams only: `streams` is (author pubkey, stream
         name) pairs, and the relay sends their observations (34601,
-        d=stream_name) and nothing else the author publishes. set_followed_authors() gets every stream of an
-        author, which for one with a thousand streams is a thousand values
-        for each one wanted.
+        d=stream_name) and nothing else the author publishes.
+        set_followed_authors() gets every stream of an author, which for one
+        with a thousand streams is a thousand values for each one wanted.
 
-        `commitment_authors` are the receivers of channels we fund: their
-        commitment tombstones (34604) carry no `p` tag, so they are followed
-        by author. Replaces the previous set; nothing to follow stops it.
+        Replaces the previous set; nothing to follow stops it.
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
         streams = sorted(set(streams))
-        commitment_authors = sorted(set(commitment_authors))
         names: dict[str, list[str]] = {}
         for author, name in streams:
             names.setdefault(author, []).append(name)
@@ -1530,21 +1095,14 @@ class SatoriNostr:
             .identifiers(chunk[i:i + FILTER_CHUNK_SIZE])
             for author, chunk in names.items()
             for i in range(0, len(chunk), FILTER_CHUNK_SIZE)
-        ] + [
-            Filter()
-            .kind(Kind(KIND_CHANNEL_COMMITMENT))
-            .authors([PublicKey.parse(p)
-                      for p in commitment_authors[i:i + FILTER_CHUNK_SIZE]])
-            for i in range(0, len(commitment_authors), FILTER_CHUNK_SIZE)
         ]
         if len(filters) > FILTER_CHUNK_SIZE:
             # More filters than a relay takes in one request (one per
             # author): follow the authors whole, as before, rather than
             # have the relay refuse the request and send nothing.
-            await self.set_followed_authors(
-                list(names) + commitment_authors)
+            await self.set_followed_authors(list(names))
             return
-        await self._follow(("streams", streams, commitment_authors), filters)
+        await self._follow(("streams", streams), filters)
 
     async def set_followed_names(
         self,
@@ -1587,8 +1145,7 @@ class SatoriNostr:
     async def _subscribe_defaults(self) -> None:
         """Subscribe to Satori events addressed to us, plus (until
         set_followed_authors() or set_followed_streams() narrows it, and
-        unless config.follow_public is off) all public observations and
-        commitment tombstones."""
+        unless config.follow_public is off) all public observations."""
         # Events addressed to us carry our pubkey in a `p` tag.
         kinds = [
             KIND_DATASTREAM_DATA,
@@ -1596,29 +1153,19 @@ class SatoriNostr:
             KIND_PAYMENT,
             KIND_ACCESS_REQUEST,
         ]
-        if self.config.channels_and_bounties:
-            kinds += [
-                KIND_CHANNEL_COMMITMENT,
-                KIND_CHANNEL_OPEN,
-                KIND_CHANNEL_SETTLED,
-                KIND_PREDICTION,
-            ]
         personal_filter = Filter().kinds(
             [Kind(k) for k in kinds]).pubkey(self._keys.public_key())
         # 0.45 takes a ReqTarget rather than a bare Filter, so a subscription can
         # say WHICH relays it is for. `auto` keeps the previous behaviour: send
         # it to every connected relay.
         await self._client.subscribe(ReqTarget.auto([personal_filter]))
-        # Public events (free observations, commitment tombstones) have no
+        # Public events (free observations) have no
         # `p` tag. Default: all of them, as before. Callers that know whom
         # they follow should narrow this with set_followed_authors() so the
         # connection doesn't pull the relay's whole observation firehose.
         if not self.config.follow_public:
             return
-        public_filter = Filter().kinds([
-            Kind(KIND_DATASTREAM_DATA),
-            Kind(KIND_CHANNEL_COMMITMENT),
-        ])
+        public_filter = Filter().kind(Kind(KIND_DATASTREAM_DATA))
         await self._client.subscribe(
             ReqTarget.auto([public_filter]), id=FOLLOW_SUBSCRIPTION_ID)
 
@@ -1671,16 +1218,6 @@ class SatoriNostr:
         elif kind == KIND_SUBSCRIPTION_ANNOUNCE:
             # Subscription announcement (public)
             await self._handle_subscription_event(event)
-        elif kind == KIND_CHANNEL_COMMITMENT:
-            # Channel commitment — partial tx from buyer to seller
-            await self._handle_commitment_event(event)
-        elif kind == KIND_CHANNEL_OPEN:
-            # Channel open announcement — sender informs receiver of new channel
-            await self._handle_channel_open_event(event)
-        elif kind == KIND_CHANNEL_SETTLED:
-            await self._handle_settlement_event(event)
-        elif kind == KIND_PREDICTION:
-            await self._handle_prediction_event(event)
         elif kind == KIND_ACCESS_REQUEST:
             await self._handle_access_request_event(event)
 
@@ -1776,27 +1313,6 @@ class SatoriNostr:
         except Exception as e:
             print(f"Error handling payment event: {e}")
 
-    async def _handle_prediction_event(self, event: Event) -> None:
-        """Handle an incoming prediction submission (kind 34608, host side).
-
-        Only the host can decrypt — others silently discard.
-        """
-        try:
-            sender_pubkey = event.author()
-            prediction_json = decrypt_json(
-                event.content(), sender_pubkey, self._keys)
-            prediction = PredictionSubmission.from_json(prediction_json)
-            # Only the predictor itself can say what it predicts.
-            if prediction.predictor_pubkey != sender_pubkey.to_hex():
-                return
-            inbound = InboundPrediction(
-                prediction=prediction,
-                event_id=event.id().to_hex(),
-            )
-            await self._prediction_queue.put(inbound)
-        except Exception:
-            pass  # not the intended recipient — silently discard
-
     async def _handle_subscription_event(self, event: Event) -> None:
         """Handle a subscription announcement event (kind 34602).
 
@@ -1826,118 +1342,6 @@ class SatoriNostr:
 
         except Exception as e:
             print(f"Error handling subscription event: {e}")
-
-    async def tombstones(self) -> AsyncIterator[str]:
-        """Receive p2sh_address strings for tombstoned commitments (sender side).
-
-        Yields the p2sh_address of each channel whose commitment has been
-        replaced by a tombstone on the relay, indicating the receiver claimed.
-        Used as a fallback reset when KIND_CHANNEL_SETTLED is not received.
-
-        Yields:
-            p2sh_address strings as they arrive
-        """
-        if not self._running:
-            raise RuntimeError("Client not running")
-        while self._running:
-            try:
-                p2sh = await asyncio.wait_for(
-                    self._tombstone_queue.get(), timeout=1.0)
-                yield p2sh
-            except asyncio.TimeoutError:
-                continue
-
-    async def _handle_commitment_event(self, event: Event) -> None:
-        """Handle a channel commitment event (kind 34604).
-
-        Tombstone events (empty content) are queued to _tombstone_queue so
-        the sender can use them as a fallback reset if KIND_CHANNEL_SETTLED
-        was not received. All other commitments are queued unconditionally —
-        the consumer (_channelProcessCommitment in start.py) filters them by
-        looking up the channel row by p2sh_address, which inherently proves
-        ownership.
-
-        The payload's `receiver_pubkey` is a 33-byte alias pubkey and
-        cannot be compared to `self.pubkey()` (a 32-byte Nostr pubkey), so the
-        payload itself cannot be used to filter at this layer. The event *tag*
-        `p`, however, is set by publish_commitment() to the receiver's Nostr
-        pubkey and could be used for a library-side filter — see the
-        `commitment p-tag filter` item in tasks/paid-stream-fixes.md.
-        """
-        try:
-            content = event.content()
-
-            # Tombstone — queue the p2sh_address as a fallback reset signal
-            if not content:
-                try:
-                    for tag in event.tags():
-                        tag_vec = tag.to_vec()
-                        if len(tag_vec) >= 2 and tag_vec[0] == 'd':
-                            await self._tombstone_queue.put(tag_vec[1])
-                            break
-                except Exception:
-                    pass
-                return
-
-            # Fix O: drop commitments not addressed to us. The `p` tag is
-            # set by publish_commitment() to the receiver's Nostr pubkey.
-            # Without this filter, stale third-party commitments on the relay
-            # trigger unnecessary DB lookups and 3-second retries on reconnect.
-            p_tag = None
-            for tag in event.tags():
-                tag_vec = tag.to_vec()
-                if len(tag_vec) >= 2 and tag_vec[0] == 'p':
-                    p_tag = tag_vec[1]
-                    break
-            if p_tag and p_tag != self.pubkey():
-                return
-
-            commitment = ChannelCommitment.from_json(content)
-
-            inbound = InboundCommitment(
-                commitment=commitment,
-                event_id=event.id().to_hex(),
-            )
-
-            await self._commitment_queue.put(inbound)
-            self._stats["commitments_received"] += 1
-
-        except Exception as e:
-            print(f"Error handling commitment event: {e}")
-
-    async def _handle_channel_open_event(self, event: Event) -> None:
-        """Handle a channel open announcement event (kind 34605).
-
-        Queues all valid open announcements. The consumer (_channelHandleOpen
-        in start.py) filters to those addressed to this node's alias pubkey.
-        """
-        try:
-            content = event.content()
-            if not content:
-                return
-            channel_open = ChannelOpen.from_json(content)
-            inbound = InboundChannelOpen(
-                channel_open=channel_open,
-                event_id=event.id().to_hex(),
-            )
-            await self._channel_open_queue.put(inbound)
-        except Exception as e:
-            print(f"Error handling channel open event: {e}")
-
-    async def _handle_settlement_event(self, event: Event) -> None:
-        """Handle a channel settlement notification event (kind 34606)."""
-        try:
-            content = event.content()
-            if not content:
-                return
-            settlement = ChannelSettlement.from_json(content)
-            inbound = InboundChannelSettlement(
-                settlement=settlement,
-                event_id=event.id().to_hex(),
-            )
-            await self._settlement_queue.put(inbound)
-        except Exception as e:
-            print(f"Error handling settlement event: {e}")
 
     async def _handle_access_request_event(self, event: Event) -> None:
         """Handle an incoming access request (kind 34609, producer side).

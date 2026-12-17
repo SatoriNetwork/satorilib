@@ -9,7 +9,7 @@ import math
 import time
 import uuid
 import zlib
-from dataclasses import dataclass, asdict, fields
+from dataclasses import dataclass, asdict
 from typing import Any
 
 
@@ -226,57 +226,6 @@ class PaymentNotification:
 
 
 @dataclass
-class ChannelCommitment:
-    """A partial transaction published by the buyer (sender) for the seller to complete.
-
-    Published as kind 34604 event (parameterized replaceable, d=p2sh_address).
-    The relay keeps only the latest commitment per channel, replacing stale ones.
-    Tagged with receiver_pubkey so the push delivery goes to the right party.
-
-    Mirrors the Commitment object in Mantra's channel relay service.
-    """
-    p2sh_address: str           # Channel identifier (P2SH address of the 2-of-2 script)
-    sender_pubkey: str          # Buyer's public key (hex)
-    receiver_pubkey: str        # Seller's public key (hex)
-    partial_tx_hex: str         # Half-signed transaction (hex-encoded)
-    sender_sigs: list[str]      # Hex-encoded signatures, one per P2SH input
-    pay_amount_sats: int        # Amount being paid to receiver this round
-    remainder_sats: int         # Change back to the channel (for the next round)
-    fee: int                    # Transaction fee in sats
-    timestamp: int              # Unix timestamp when published
-    stream_name: str = ''       # Which stream this payment is for
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize to dictionary."""
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ChannelCommitment":
-        # Tolerant to unknown keys so a producer adding fields (e.g. an
-        # unmerged fetch_kind/fetch_t1/fetch_t2 experiment) doesn't break
-        # consumers that haven't been upgraded yet.
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
-
-    def to_json(self) -> str:
-        """Serialize to JSON string."""
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> "ChannelCommitment":
-        """Deserialize from JSON string."""
-        return cls.from_dict(json.loads(json_str))
-
-
-@dataclass
-class InboundCommitment:
-    """A received channel commitment after parsing."""
-    commitment: ChannelCommitment   # The commitment data
-    event_id: str                   # Nostr event ID
-    raw_event: dict[str, Any] | None = None  # Optional raw Nostr event
-
-
-@dataclass
 class InboundObservation:
     """A received observation after decryption and parsing."""
     stream_name: str                    # Which stream it's from
@@ -320,146 +269,6 @@ class SatoriNostrConfig:
     # follow. True (the default) follows every public observation on the
     # relay from the first moment, which a caller then narrows.
     follow_public: bool = True
-    # False: the subscription for events addressed to us leaves out the
-    # Evrmore channel events (34604 to 34606) and bounty predictions (34608),
-    # for a caller that reads none of them; unread they would pile up in
-    # their queues.
-    channels_and_bounties: bool = True
-
-
-@dataclass
-class ChannelOpen:
-    """Channel open announcement published by the sender to inform the receiver.
-
-    Published as kind 34605 event (parameterized replaceable, d=p2sh_address).
-    Tagged with receiver_nostr_pubkey so Nostr pushes it to the right party.
-    The receiver saves this to their DB so they can process future commitments.
-    """
-    p2sh_address: str       # Channel identifier
-    sender_pubkey: str      # Sender's alias pubkey (hex)
-    receiver_pubkey: str    # Receiver's alias pubkey (hex)
-    redeem_script: str      # Hex-encoded P2SH redeem script
-    funding_txid: str       # Funding transaction ID
-    funding_vout: int       # Funding output index
-    locked_sats: int        # Amount locked in the channel
-    blocks: int | None      # CSV timeout in blocks (mutually exclusive with minutes)
-    minutes: float | None   # CSV timeout in minutes (mutually exclusive with blocks)
-    timestamp: int          # Unix timestamp when opened
-    sender_nostr_pubkey: str = ''  # Sender's Nostr pubkey so receiver can notify them
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ChannelOpen":
-        return cls(**data)
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> "ChannelOpen":
-        return cls.from_dict(json.loads(json_str))
-
-
-@dataclass
-class InboundChannelOpen:
-    """A received channel open announcement after parsing."""
-    channel_open: ChannelOpen
-    event_id: str
-    raw_event: dict[str, Any] | None = None
-
-
-@dataclass
-class ChannelSettlement:
-    """Notification from receiver to sender after a channel claim.
-
-    Published as kind 34606 event (parameterized replaceable, d=p2sh_address).
-    Tagged with sender_nostr_pubkey so Nostr pushes it to the sender.
-    Contains the new P2SH funding UTXO so sender can continue paying.
-    If new_funding_vout == -1, the channel was fully drained (no change output).
-    """
-    p2sh_address: str       # Channel identifier
-    claim_txid: str         # The broadcast claim tx
-    new_funding_vout: int   # Output index of the P2SH change (-1 if fully drained)
-    new_locked_sats: int    # New UTXO value (0 if fully drained)
-    timestamp: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ChannelSettlement":
-        return cls(**data)
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> "ChannelSettlement":
-        return cls.from_dict(json.loads(json_str))
-
-
-@dataclass
-class InboundChannelSettlement:
-    """A received channel settlement notification after parsing."""
-    settlement: ChannelSettlement
-    event_id: str
-    raw_event: dict[str, Any] | None = None
-
-
-@dataclass
-class BountyAnnouncement:
-    """Public announcement of a prediction bounty hosted on a data stream.
-
-    Published as kind 34607 event (parameterized replaceable,
-    d=stream_name:stream_provider_pubkey:host_pubkey).
-
-    Re-publishing replaces the previous announcement. Setting active=False
-    (or publishing empty content) closes the bounty.
-
-    pay_per_obs_sats is the total the host promises to pay per observation,
-    distributed across predictors however the host chooses. paid_predictors
-    and competing_predictors are intent metadata — social signals, not
-    enforced constraints.
-    """
-    stream_name: str
-    stream_provider_pubkey: str
-    host_pubkey: str
-    pay_per_obs_sats: int
-    paid_predictors: int
-    competing_predictors: int
-    scoring_metric: str
-    horizon: int
-    active: bool
-    timestamp: int
-    scoring_params: dict[str, Any] | None = None
-
-    def __post_init__(self):
-        if self.scoring_params is None:
-            self.scoring_params = {}
-
-    def d_tag(self) -> str:
-        return f'{self.stream_name}:{self.stream_provider_pubkey}:{self.host_pubkey}'
-
-    def close(self) -> 'BountyAnnouncement':
-        import dataclasses
-        return dataclasses.replace(
-            self, active=False, timestamp=self.timestamp + 1)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> 'BountyAnnouncement':
-        return cls(**data)
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> 'BountyAnnouncement':
-        return cls.from_dict(json.loads(json_str))
 
 
 def announcedAliasPubkey(metadata: dict[str, Any] | None) -> str | None:
@@ -472,64 +281,6 @@ def announcedAliasPubkey(metadata: dict[str, Any] | None) -> str | None:
     if metadata.get('alias_pubkey'):
         return metadata['alias_pubkey']
     return metadata.get('wallet_pubkey')
-
-
-def predictorAliasPubkey(content: dict[str, Any]) -> str | None:
-    """The predictor's alias pubkey from a prediction submission's content.
-
-    The current form names it predictor_alias_pubkey; an older neuron's
-    submission names it predictor_wallet_pubkey (the same key).
-    """
-    if content.get('predictor_alias_pubkey'):
-        return content['predictor_alias_pubkey']
-    return content.get('predictor_wallet_pubkey')
-
-
-@dataclass
-class PredictionSubmission:
-    """A prediction sent from a predictor to a bounty host.
-
-    Sent as kind 34608 encrypted DM (NIP-04) directly to the host.
-    Not broadcast publicly — only the host can read it.
-
-    The stream is uniquely identified by (stream_name, stream_provider_pubkey).
-    seq_num identifies which upcoming observation this predicts.
-    """
-    stream_name: str
-    stream_provider_pubkey: str
-    predictor_pubkey: str
-    predictor_alias_pubkey: str
-    seq_num: int
-    predicted_value: float
-    timestamp: int
-
-    def stream_key(self) -> str:
-        return f'{self.stream_name}:{self.stream_provider_pubkey}'
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> 'PredictionSubmission':
-        known = {f.name for f in fields(cls)}
-        values = {k: v for k, v in data.items() if k in known}
-        values['predictor_alias_pubkey'] = predictorAliasPubkey(data)
-        return cls(**values)
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
-
-    @classmethod
-    def from_json(cls, json_str: str) -> 'PredictionSubmission':
-        return cls.from_dict(json.loads(json_str))
-
-
-@dataclass
-class InboundPrediction:
-    """A received prediction submission after parsing."""
-    prediction: PredictionSubmission
-    event_id: str
-    raw_event: dict[str, Any] | None = None
 
 
 @dataclass
@@ -573,11 +324,6 @@ KIND_DATASTREAM_ANNOUNCE = 34600    # Datastream metadata announcement (paramete
 KIND_DATASTREAM_DATA = 34601        # Observation data (parameterized replaceable, d=stream_name; a paid delivery d=stream_name:subscriber)
 KIND_SUBSCRIPTION_ANNOUNCE = 34602  # Subscription announcement (parameterized replaceable, d=stream_name:provider_pubkey)
 KIND_PAYMENT = 34603                # Payment notification (parameterized replaceable, d=stream_name:provider_pubkey)
-KIND_CHANNEL_COMMITMENT = 34604     # Channel commitment (parameterized replaceable, d=p2sh_address — relay keeps latest per channel)
-KIND_CHANNEL_OPEN = 34605           # Channel open announcement (parameterized replaceable, d=p2sh_address — informs receiver)
-KIND_CHANNEL_SETTLED = 34606        # Channel settlement notification (parameterized replaceable, d=p2sh_address — informs sender)
-KIND_BOUNTY_ANNOUNCE = 34607        # Bounty announcement (parameterized replaceable, d=stream_name:provider_pubkey:host_pubkey)
-KIND_PREDICTION = 34608             # Prediction submission (encrypted DM from predictor to host; parameterized replaceable, d=its bounty's: a relay keeps a predictor's latest per bounty)
 KIND_ACCESS_REQUEST = 34609         # Access request (encrypted DM from subscriber to producer for approval-gated streams; parameterized replaceable, d=stream_name:producer_pubkey)
 KIND_STREAM_HISTORY = 34610         # A stream's past, stored on relays by its publisher (parameterized replaceable). d=stream_name: the index, {piece d: its row count}. d=stream_name:window_seconds:window_number: one piece, its rows packed (pack_history)
 

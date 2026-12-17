@@ -265,8 +265,7 @@ class TestFollowedAuthors:
     @pytest.mark.asyncio
     async def test_followed_authors_scopes_public_events(self, capped_relay):
         from nostr_sdk import Event
-        from satorilib.satori_nostr.models import (
-            KIND_CHANNEL_COMMITMENT, KIND_SUBSCRIPTION_ANNOUNCE)
+        from satorilib.satori_nostr.models import KIND_SUBSCRIPTION_ANNOUNCE
         me, a, b = Keys.generate(), Keys.generate(), Keys.generate()
         a_hex, b_hex = a.public_key().to_hex(), b.public_key().to_hex()
         client = await started_client(capped_relay.url, capped_relay, keys=me)
@@ -283,19 +282,10 @@ class TestFollowedAuthors:
                     "nostr_pubkey": me.public_key().to_hex(),
                     "timestamp": now, "payment_channel": None}),
                     [["d", "mine"], ["p", me.public_key().to_hex()]], now),
-                # b's untagged commitment tombstone: not followed
-                signed_event(b, KIND_CHANNEL_COMMITMENT, "",
-                             [["d", "p2sh_b"], ["action", "claimed"]], now),
-                # a's tombstone: followed
-                signed_event(a, KIND_CHANNEL_COMMITMENT, "",
-                             [["d", "p2sh_a"], ["action", "claimed"]], now),
             ]
             for ev in events:
                 await pub._client.send_event(Event.from_json(json.dumps(ev)))
             got = await self._drain_observations(client)
-            tombstones = []
-            while not client._tombstone_queue.empty():
-                tombstones.append(client._tombstone_queue.get_nowait())
             subscribers = []
             while not client._subscription_queue.empty():
                 subscribers.append(client._subscription_queue.get_nowait().subscription.subscriber_pubkey)
@@ -304,7 +294,6 @@ class TestFollowedAuthors:
             await pub.stop()
 
         assert [o.nostr_pubkey for o in got] == [a_hex]
-        assert tombstones == ["p2sh_a"]
         assert b_hex in subscribers
 
     @pytest.mark.asyncio
@@ -366,34 +355,6 @@ class TestFollowedStreams:
             await pub.stop()
         assert sorted((o.nostr_pubkey, o.stream_name) for o in got) == [
             (a_hex, "bitcoin"), (a_hex, "gold")]
-
-    @pytest.mark.asyncio
-    async def test_a_channel_receivers_tombstone_still_arrives(self, capped_relay):
-        from satorilib.satori_nostr.models import KIND_CHANNEL_COMMITMENT
-        a, receiver, other = Keys.generate(), Keys.generate(), Keys.generate()
-        a_hex = a.public_key().to_hex()
-        client = await started_client(capped_relay.url, capped_relay)
-        pub = await started_client(capped_relay.url)
-        try:
-            await client.set_followed_streams(
-                [(a_hex, "gold")], [receiver.public_key().to_hex()])
-            now = int(time.time())
-            await self._send(
-                pub,
-                observation(a, "gold", now),
-                signed_event(receiver, KIND_CHANNEL_COMMITMENT, "",
-                             [["d", "p2sh_ours"], ["action", "claimed"]], now),
-                signed_event(other, KIND_CHANNEL_COMMITMENT, "",
-                             [["d", "p2sh_other"], ["action", "claimed"]], now))
-            got = await self._drain_observations(client)
-            tombstones = []
-            while not client._tombstone_queue.empty():
-                tombstones.append(client._tombstone_queue.get_nowait())
-        finally:
-            await client.stop()
-            await pub.stop()
-        assert [o.stream_name for o in got] == ["gold"]
-        assert tombstones == ["p2sh_ours"]
 
     @pytest.mark.asyncio
     async def test_an_unchanged_set_sends_no_new_request(self, capped_relay):
