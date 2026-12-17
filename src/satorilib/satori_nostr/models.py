@@ -269,6 +269,13 @@ class SatoriNostrConfig:
     # follow. True (the default) follows every public observation on the
     # relay from the first moment, which a caller then narrows.
     follow_public: bool = True
+    # True: this client takes direct links (WebRTC between neurons, the
+    # neuron's direct.py). Its announcements carry DIRECT_TAG, and kind
+    # KIND_SIGNAL addressed to it, the setup of a link, is asked of the
+    # relays and handed to the handler set_direct_hooks() was given. Off by
+    # default: the tag promises a link, so only a caller that has a handler
+    # says it.
+    direct: bool = False
 
 
 def announcedAliasPubkey(metadata: dict[str, Any] | None) -> str | None:
@@ -326,6 +333,9 @@ KIND_SUBSCRIPTION_ANNOUNCE = 34602  # Subscription announcement (parameterized r
 KIND_PAYMENT = 34603                # Payment notification (parameterized replaceable, d=stream_name:provider_pubkey)
 KIND_ACCESS_REQUEST = 34609         # Access request (encrypted DM from subscriber to producer for approval-gated streams; parameterized replaceable, d=stream_name:producer_pubkey)
 KIND_STREAM_HISTORY = 34610         # A stream's past, stored on relays by its publisher (parameterized replaceable). d=stream_name: the index, {piece d: its row count}. d=stream_name:window_seconds:window_number: one piece, its rows packed (pack_history)
+KIND_SIGNAL = 25050                 # The setup of a direct link between neurons (ephemeral; NIP-04 content, p = the other end): an offer or an answer
+# The tag an announcement carries when its author takes direct (WebRTC) links: the app's DIRECT_TAG (src/nostr/satori.js).
+DIRECT_TAG = ("direct", "webrtc")
 
 
 # Standard cadence values (in seconds)

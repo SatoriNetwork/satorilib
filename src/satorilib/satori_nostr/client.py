@@ -5,6 +5,8 @@ Provides APIs for:
 - Subscribers: discovering streams, subscribing, sending payments, receiving data
 """
 import asyncio
+import inspect
+import logging
 import time
 import json
 from typing import Optional, AsyncIterator
@@ -44,6 +46,8 @@ from .models import (
     KIND_PAYMENT,
     KIND_ACCESS_REQUEST,
     KIND_STREAM_HISTORY,
+    KIND_SIGNAL,
+    DIRECT_TAG,
     compute_stream_topic_tag,
 )
 from .dedupe import DedupeCache
@@ -69,6 +73,8 @@ FILTER_CHUNK_SIZE = 200
 # for nothing. Requests of many names are kept well below it.
 REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
+
+log = logging.getLogger(__name__)
 
 
 def _d_tag(event: Event) -> str:
@@ -159,6 +165,13 @@ class SatoriNostr:
         # this client follows; see set_followed_authors().
         self._followed = None
 
+        # A direct link's two ends (config.direct; see set_direct_hooks()):
+        # where a setup message goes, and who is told of each public event
+        # we sign. The setups in flight are held so they can be ended.
+        self._on_signal = None
+        self._record = None
+        self._signal_tasks: set[asyncio.Task] = set()
+
         # Statistics
         self._stats = {
             "observations_sent": 0,
@@ -216,13 +229,64 @@ class SatoriNostr:
         await self._client.send_event(signed)
         return signed
 
+    def set_direct_hooks(self, on_signal=None, record=None) -> None:
+        """Hand a direct link's two ends to this client (config.direct).
+
+        on_signal(event): each kind KIND_SIGNAL event addressed to us, as its
+        NIP-01 dict, once (sync or async). It runs as a task of its own, since
+        a setup waits seconds for ICE and the observations behind it must not.
+        record(event): each public event we sign (announcement, observation,
+        relay list), as its NIP-01 dict, before it is sent: it is ours to serve
+        over a link whether or not a relay takes it. A hook that raises is
+        logged and the publish goes on.
+
+        Replaces both; no argument takes both away.
+        """
+        self._on_signal = on_signal
+        self._record = record
+
+    def _record_public(self, signed: Event) -> None:
+        if self._record is None:
+            return
+        try:
+            self._record(json.loads(signed.as_json()))
+        except Exception as e:
+            log.warning("direct record hook failed: %s", e)
+
+    def _dispatch_signal(self, event: Event) -> None:
+        """Hand a setup message to the handler, as a task."""
+        handler = self._on_signal
+        if handler is None:
+            return
+        try:
+            data = json.loads(event.as_json())
+        except Exception:
+            return
+        task = asyncio.create_task(self._run_signal(handler, data))
+        self._signal_tasks.add(task)
+        task.add_done_callback(self._signal_tasks.discard)
+
+    @staticmethod
+    async def _run_signal(handler, data: dict) -> None:
+        try:
+            result = handler(data)
+            if inspect.isawaitable(result):
+                await result
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("direct setup handler failed: %s", e)
+
     async def _send_public(self, builder: EventBuilder) -> Event | None:
         """As _send_builder, for the public events (announcement, observation,
         relay list): None when no relay accepted the event, a relay that is not
         connected among them. start() does not fail on a relay it cannot
         reach, so without this a publish to a dead relay read as sent.
+
+        Every one we sign goes to the record hook (set_direct_hooks) first.
         """
         signed = self._sign(builder)
+        self._record_public(signed)
         output = await self._client.send_event(signed)
         return signed if output.success else None
 
@@ -288,7 +352,11 @@ class SatoriNostr:
         if not self._running:
             raise RuntimeError("Client is not running")
 
-        # Cancel listener task
+        # End the link setups in flight, then the listener task
+        for task in list(self._signal_tasks):
+            task.cancel()
+        if self._signal_tasks:
+            await asyncio.gather(*self._signal_tasks, return_exceptions=True)
         if self._listener_task:
             self._listener_task.cancel()
             try:
@@ -354,6 +422,10 @@ class SatoriNostr:
             # Add approval-gated tag for private streams
             if metadata.approval_required:
                 tags.append(Tag.parse(["approval_required", "true"]))
+
+            # We take direct links (never said of a tombstone: the stream is gone)
+            if self.config.direct:
+                tags.append(Tag.parse(list(DIRECT_TAG)))
 
         # Build event with metadata as content
         builder = EventBuilder(
@@ -680,6 +752,25 @@ class SatoriNostr:
         paid streams too) or pass the event to parse_observation_event()."""
         return await self._fetch_latest_by_coordinate(
             KIND_DATASTREAM_DATA, pairs)
+
+    async def find_direct_providers(
+        self, pairs: list[tuple[str, str]]
+    ) -> set[str]:
+        """The providers (hex pubkeys) among these (provider_pubkey,
+        stream_name) pairs whose latest announcement of a stream carries
+        DIRECT_TAG: they take direct links. The tag is read as the app reads it
+        (a tag with more after it counts); a tombstone says nothing of links.
+        """
+        providers = set()
+        latest = await self._fetch_latest_by_coordinate(
+            KIND_DATASTREAM_ANNOUNCE, pairs)
+        for (author, _), event in latest.items():
+            vecs = [t.to_vec() for t in event.tags()]
+            if any(v[:2] == ["status", "deleted"] for v in vecs):
+                continue
+            if any(v[:2] == list(DIRECT_TAG) for v in vecs):
+                providers.add(author)
+        return providers
 
     async def find_datastreams(
         self, pairs: list[tuple[str, str]]
@@ -1155,6 +1246,8 @@ class SatoriNostr:
             KIND_PAYMENT,
             KIND_ACCESS_REQUEST,
         ]
+        if self.config.direct:
+            kinds.append(KIND_SIGNAL)
         personal_filter = Filter().kinds(
             [Kind(k) for k in kinds]).pubkey(self._keys.public_key())
         # 0.45 takes a ReqTarget rather than a bare Filter, so a subscription can
@@ -1222,6 +1315,8 @@ class SatoriNostr:
             await self._handle_subscription_event(event)
         elif kind == KIND_ACCESS_REQUEST:
             await self._handle_access_request_event(event)
+        elif kind == KIND_SIGNAL:
+            self._dispatch_signal(event)
 
     async def _handle_observation_event(self, event: Event) -> None:
         """Handle an observation data event (kind 34601).
