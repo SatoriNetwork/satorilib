@@ -74,6 +74,18 @@ FILTER_CHUNK_SIZE = 200
 REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
 
+# The nostr-sdk Clients no SatoriNostr is using. A Client that is let go of is
+# sometimes never freed by its Rust side (~6.17 MB left behind each time; it
+# shows when the box is busy, 65 in 100 cycles on one CPU, 1 to 3 in 100
+# unloaded; tests/test_client_stop.py is the measure), and no pause or close
+# order we tried cured it. A Client that is never let go of never leaks, so
+# stop() puts its Client back here, cleaned, and start() takes one from here.
+# Since 0.45 a Client takes no signer, so any SatoriNostr can take any idle
+# one. No cap: the pool is as big as the most SatoriNostr ever running at once
+# (a Client is in it only while no SatoriNostr has it), which the neuron
+# bounds: its relays plus 8 out links.
+_idle_clients: list[Client] = []
+
 log = logging.getLogger(__name__)
 
 
@@ -335,29 +347,41 @@ class SatoriNostr:
         # nostr-sdk 0.45 took the signer off the client: `Client()` has no
         # arguments, `NostrSigner` became a protocol rather than a factory, and
         # `send_event_builder` is gone. Events are now built, signed with the
-        # keys, and sent already-signed — see `_send_builder`.
-        self._client = Client()
-
-        # Add relays
-        for relay_url in self.config.relay_urls:
-            await self._client.add_relay(RelayUrl.parse(relay_url))
-
-        # Connect to relays and wait for connection.
+        # keys, and sent already-signed: see `_send_builder`.
         #
-        # 0.45 folded `wait_for_connection(timeout)` into `connect(and_wait)`:
-        # passing a duration connects AND waits, so the two calls became one.
-        await self._client.connect(timedelta(seconds=5))
+        # An idle Client of an earlier SatoriNostr is taken in preference to a
+        # new one (see _idle_clients); popped, so no other SatoriNostr has it.
+        self._client = _idle_clients.pop() if _idle_clients else Client()
+        try:
+            # Add relays
+            for relay_url in self.config.relay_urls:
+                await self._client.add_relay(RelayUrl.parse(relay_url))
 
-        # Open the notification stream before subscribing so no event that
-        # arrives in between is missed, then subscribe here (not in the
-        # listener task) so set_followed_authors() can never be overtaken
-        # by the default subscription.
-        notifications = self._client.notifications()
-        await self._subscribe_defaults()
-        self._listener_task = asyncio.create_task(
-            self._event_listener(notifications))
+            # Connect to relays and wait for connection.
+            #
+            # 0.45 folded `wait_for_connection(timeout)` into `connect(and_wait)`:
+            # passing a duration connects AND waits, so the two calls became one.
+            await self._client.connect(timedelta(seconds=5))
 
-        self._running = True
+            # Open the notification stream before subscribing so no event that
+            # arrives in between is missed, then subscribe here (not in the
+            # listener task) so set_followed_authors() can never be overtaken
+            # by the default subscription.
+            notifications = self._client.notifications()
+            await self._subscribe_defaults()
+            self._listener_task = asyncio.create_task(
+                self._event_listener(notifications))
+
+            self._running = True
+        except BaseException:
+            # A start() that fails (or is cancelled) half way ends what it
+            # began, as stop() does: stop() refuses a client that is not
+            # running, so nobody else could give the Client back.
+            try:
+                await self._end()
+            except Exception:
+                log.debug("ending a start() that failed", exc_info=True)
+            raise
 
     async def stop(self) -> None:
         """Stop the client and disconnect from relays.
@@ -368,7 +392,15 @@ class SatoriNostr:
         if not self._running:
             raise RuntimeError("Client is not running")
 
-        # End the link setups in flight, then the listener task
+        try:
+            await self._end()
+        finally:
+            self._running = False
+
+    async def _end(self) -> None:
+        """End what start() began: the link setups in flight and the listener
+        task, then the Client, which goes back to the pool (_idle_clients)
+        instead of being let go of."""
         for task in list(self._signal_tasks):
             task.cancel()
         if self._signal_tasks:
@@ -379,12 +411,27 @@ class SatoriNostr:
                 await self._listener_task
             except asyncio.CancelledError:
                 pass
+            self._listener_task = None
 
-        # Disconnect from relays
-        if self._client:
-            await self._client.disconnect()
-
-        self._running = False
+        # Taken off this object first: from here on it is no one's but the
+        # pool's, and a call that arrives meanwhile finds no client.
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.unsubscribe_all()
+            await client.remove_all_relays(True)
+            # A Client keeps the events it has seen and does not deliver one
+            # twice: wiped, so the next SatoriNostr to take it is told what
+            # the relays have, and sees nothing of ours.
+            await client.database().wipe()
+        except BaseException:
+            # Its state is not known, so it is not reused: it is let go of,
+            # which is what happened to every Client before the pool.
+            log.warning("a nostr-sdk Client could not be cleaned; not reused",
+                        exc_info=True)
+            raise
+        _idle_clients.append(client)
 
     # ========================================================================
     # PROVIDER APIs
