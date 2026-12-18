@@ -5,7 +5,6 @@ Provides APIs for:
 - Subscribers: discovering streams, subscribing, sending payments, receiving data
 """
 import asyncio
-import inspect
 import logging
 import time
 import json
@@ -245,7 +244,7 @@ class SatoriNostr:
         """Hand a direct link's two ends to this client (config.direct).
 
         on_signal(event): each kind KIND_SIGNAL event addressed to us, as its
-        NIP-01 dict, once (sync or async). It runs as a task of its own, since
+        NIP-01 dict, once (an async function). It runs as a task of its own, since
         a setup waits seconds for ICE and the observations behind it must not.
         record(event): each public event we sign (announcement, observation,
         relay list), as its NIP-01 dict, before it is sent: it is ours to serve
@@ -281,9 +280,7 @@ class SatoriNostr:
     @staticmethod
     async def _run_signal(handler, data: dict) -> None:
         try:
-            result = handler(data)
-            if inspect.isawaitable(result):
-                await result
+            await handler(data)
         except asyncio.CancelledError:
             raise
         except Exception as e:
