@@ -97,6 +97,11 @@ def _d_tag(event: Event) -> str:
     return ""
 
 
+def _is_tombstone(event: Event) -> bool:
+    """True when the event carries ["status", "deleted"] (a tag with more after it counts, as the app reads it)."""
+    return any(t.to_vec()[:2] == ["status", "deleted"] for t in event.tags())
+
+
 class SatoriNostr:
     """Main client for Satori datastream pub/sub over Nostr.
 
@@ -706,8 +711,7 @@ class SatoriNostr:
                 seen_coords.add(coord)
                 try:
                     # Skip events with status=deleted tag (tombstones)
-                    tag_values = [t.to_vec() for t in event.tags()]
-                    if ["status", "deleted"] in tag_values:
+                    if _is_tombstone(event):
                         continue
                     metadata = DatastreamMetadata.from_json(event.content())
                     # The content is only what its author typed: a listing
@@ -825,10 +829,9 @@ class SatoriNostr:
         latest = await self._fetch_latest_by_coordinate(
             KIND_DATASTREAM_ANNOUNCE, pairs)
         for (author, _), event in latest.items():
-            vecs = [t.to_vec() for t in event.tags()]
-            if any(v[:2] == ["status", "deleted"] for v in vecs):
+            if _is_tombstone(event):
                 continue
-            if any(v[:2] == list(DIRECT_TAG) for v in vecs):
+            if any(t.to_vec()[:2] == list(DIRECT_TAG) for t in event.tags()):
                 providers.add(author)
         return providers
 
@@ -843,8 +846,7 @@ class SatoriNostr:
             KIND_DATASTREAM_ANNOUNCE, pairs)
         for key, event in latest.items():
             try:
-                tag_values = [t.to_vec() for t in event.tags()]
-                if ["status", "deleted"] in tag_values:
+                if _is_tombstone(event):
                     continue
                 found[key] = DatastreamMetadata.from_json(event.content())
             except Exception as e:
