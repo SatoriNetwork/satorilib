@@ -120,6 +120,10 @@ class DatastreamObservation:
     # A prediction of one of central's streams: the game type it is for
     # (central's games); None names none, and it is left out of the event.
     game: str | None = None
+    # A prediction's 80% range, `[low, high]`: where the neuron expects the
+    # value 8 times in 10 (the 10% and the 90% point), sent when the game
+    # asks for one. None sends none, and it is left out of the event.
+    range: list | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to dictionary."""
@@ -131,6 +135,8 @@ class DatastreamObservation:
         }
         if self.game:
             data["game"] = self.game
+        if self.range is not None:
+            data["range"] = list(self.range)
         return data
 
     @classmethod
@@ -142,6 +148,7 @@ class DatastreamObservation:
             value=data["value"],
             seq_num=data["seq_num"],
             game=data.get("game"),
+            range=data.get("range"),
         )
 
     def to_json(self) -> str:
