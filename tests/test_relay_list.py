@@ -1,5 +1,6 @@
 """getRelays asks central for the old list, or with a Nostr key for this neuron's own."""
 
+import json
 from types import SimpleNamespace
 
 from satorilib.server.server import SatoriServerClient
@@ -103,6 +104,51 @@ def test_inputs_are_reported_with_the_neurons_login():
     client._makeAuthenticatedCall = call
     assert client.reportInputs({"btc": ["gold", "nothing"], "eth": []}) == {"btc": ["gold"], "eth": []}
     assert sent == [("post", "/api/v1/inputs/report", '{"btc": ["gold", "nothing"], "eth": []}', False)]
+
+
+def test_a_newer_report_carries_the_check_and_the_profile():
+    """With `more`, the report is the newer shape: each stream's inputs in use, its model's check and its
+    correlation profile. A stream with a profile and no input in use is in it too."""
+    sent = []
+
+    def call(function, endpoint, payload=None, raiseForStatus=True, **kwargs):
+        sent.append(json.loads(payload))
+        return SimpleNamespace(status_code=200, json=lambda: {"stored": {"btc": ["gold"], "eth": []}})
+
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client._makeAuthenticatedCall = call
+    entry = {"input": "oil", "score": 0.2, "strength": 0.4, "lead": 1, "sign": -1, "steady": 5, "tries": 920, "rows": 600}
+    more = {"btc": {"error": 0.8, "profile": [entry]}, "eth": {"profile": [entry]}}
+    assert client.reportInputs({"btc": ["gold"]}, more) == {"btc": ["gold"], "eth": []}
+    assert sent == [{"v": 2, "streams": {
+        "btc": {"used": ["gold"], "error": 0.8, "profile": [entry]},
+        "eth": {"used": [], "profile": [entry]}}}]
+    # With nothing more to say it is the report as it was.
+    sent.clear()
+    client.reportInputs({"btc": ["gold"]}, {})
+    client.reportInputs({"btc": ["gold"]})
+    assert sent == [{"btc": ["gold"]}, {"btc": ["gold"]}]
+
+
+def test_an_older_central_gets_the_inputs_in_use_alone():
+    """A central that knows the call and not the newer shape refuses it (422): it is told what it understands."""
+    sent = []
+
+    def call(function, endpoint, payload=None, raiseForStatus=True, **kwargs):
+        sent.append(json.loads(payload))
+        if "v" in sent[-1]:
+            return SimpleNamespace(status_code=422, json=lambda: {"detail": "a report is an object of at most 60 streams"})
+        return SimpleNamespace(status_code=200, json=lambda: {"stored": {"btc": ["gold"]}})
+
+    client = SatoriServerClient.__new__(SatoriServerClient)
+    client._makeAuthenticatedCall = call
+    assert client.reportInputs({"btc": ["gold"]}, {"btc": {"error": 0.8, "profile": []}}) == {"btc": ["gold"]}
+    assert [("v" in body) for body in sent] == [True, False] and sent[1] == {"btc": ["gold"]}
+    # One that does not know the call at all (404) is asked once.
+    sent.clear()
+    client._makeAuthenticatedCall = lambda function, endpoint, payload=None, **kwargs: (
+        sent.append(payload), SimpleNamespace(status_code=404, json=lambda: {}))[1]
+    assert client.reportInputs({"btc": ["gold"]}, {"btc": {"error": 0.8}}) is None and len(sent) == 1
 
 
 def test_a_report_central_did_not_take_is_none():
