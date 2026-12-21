@@ -52,55 +52,8 @@ class Subscription:
 
 class Electrumx(ElectrumxConnection):
 
-    #electrumxServers = pd.DataFrame({
-    #    'ip': [
-    #        '128.199.1.149',
-    #        '146.190.149.237',
-    #        '146.190.38.120',
-    #        'electrum1-mainnet.evrmorecoin.org',
-    #        'electrum2-mainnet.evrmorecoin.org',
-    #        'electrumx.satorinet.ie',
-    #        '1-electrum.satorinet.ie',
-    #        'evr-electrum.wutup.io',
-    #        '128.199.1.149',
-    #        '146.190.149.237',
-    #        '146.190.38.120',
-    #        'electrum1-mainnet.evrmorecoin.org',
-    #        'electrum2-mainnet.evrmorecoin.org',
-    #        '135.181.212.189', #WilQSL
-    #        'evr-electrum.wutup.io', #Kasvot Växt
-    #    ],
-    #    'domain': [
-    #        '128.199.1.149',
-    #        '146.190.149.237',
-    #        '146.190.38.120',
-    #        'electrum1-mainnet.evrmorecoin.org',
-    #        'electrum2-mainnet.evrmorecoin.org',
-    #        'electrumx.satorinet.ie',
-    #        '1-electrum.satorinet.ie',
-    #        'evr-electrum.wutup.io',
-    #        '128.199.1.149',
-    #        '146.190.149.237',
-    #        '146.190.38.120',
-    #        'electrum1-mainnet.evrmorecoin.org',
-    #        'electrum2-mainnet.evrmorecoin.org',
-    #        '135.181.212.189', #WilQSL
-    #        'evr-electrum.wutup.io', #Kasvot Växt
-    #    ],
-    #    'version': ['v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10','v1.10'],
-    #    'port': ['50002','50002','50002','50002','50002','50002','50002','50002','50001','50001','50001','50001','50001','50001','50001'],
-    #    'port_type': ['s','s','s','s','s','s','s','s','t','t','t','t','t','t','t'],
-    #    'timestamp': ['0','0','0','0','0','0','0','0','0','0','0','0','0','0','0']
-    #})
-
     # Stable servers first; evrx-1 last because its persistent connection tends
     # to flap. Includes the extra hosts central maintains for more fallbacks.
-    #
-    # 167.71.11.203 (the pool box) was removed 2026-08-12: its ElectrumX stopped
-    # at block 1768205, mined 2026-03-20, and still answers queries normally
-    # from that stale tip. SATORIEVR was not issued until ~block 1896008, so it
-    # reports every wallet as holding 0 SATORIEVR. Re-add only once it is
-    # verifiably synced to the chain tip.
     electrumxServers: list[str] = [
         'electrum1-mainnet.evrmorecoin.org:50002',
         'electrum2-mainnet.evrmorecoin.org:50002',

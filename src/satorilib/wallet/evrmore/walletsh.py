@@ -14,9 +14,6 @@ from satorilib.wallet.evrmore.wallet import AssetTransaction
 
 class EvrmoreP2SHWallet(WalletBase):
     electrumx_servers: list[str] = [
-        '128.199.1.149:50002',
-        '146.190.149.237:50002',
-        '146.190.38.120:50002',
         'electrum1-mainnet.evrmorecoin.org:50002',
         'electrum2-mainnet.evrmorecoin.org:50002',
     ]
