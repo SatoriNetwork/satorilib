@@ -220,32 +220,6 @@ class EvrmoreWallet(Wallet, RpcMethodsMixin):
 
     # transaction creation ####################################################
 
-    def _checkSatoriValue(self, output: CMutableTxOut, amount: float=None) -> bool:
-        '''
-        returns true if the output is a satori output of amount or self.mundoFee
-        '''
-        nextOne = False
-        for i, x in enumerate(output.scriptPubKey):
-            if nextOne:
-                # doesn't padd with 0s at the end
-                # b'rvnt\x06SATORI\x00\xe1\xf5\x05'
-                # b'rvnt\x06SATORI\x00\xe1\xf5\x05\x00\x00\x00\x00'
-                expected = bytes.fromhex(
-                    AssetTransaction.satoriHex(self.symbol) +
-                    TxUtils.padHexStringTo8Bytes(
-                        TxUtils.intToLittleEndianHex(
-                            TxUtils.asSats(amount or self.mundoFee))))
-                # handle both formats: with and without asset protocol
-                # length prefix byte (e.g. 0x13 for 19-byte SATORI data)
-                if x.startswith(expected):
-                    return True
-                if len(x) > 1 and x[1:].startswith(expected):
-                    return True
-                return False
-            if x == OP_EVR_ASSET:
-                nextOne = True
-        return False
-
     def _compileInputs(
         self,
         gatheredCurrencyUnspents: list = None,
@@ -439,38 +413,6 @@ class EvrmoreWallet(Wallet, RpcMethodsMixin):
                 signatures=other_sigs)
         return tx
 
-    def _createPartialOriginatorSimple(self, txins: list, txinScripts: list, txouts: list) -> CMutableTransaction:
-        ''' simple version SIGHASH_ANYONECANPAY | SIGHASH_ALL
-        Used for Mundo transactions where the completer adds inputs only. '''
-        tx = CMutableTransaction(txins, txouts)
-        for i, (txin, txinScriptPubKey) in enumerate(zip(txins, txinScripts)):
-            self._signInput(
-                tx=tx,
-                i=i,
-                txin=txin,
-                txinScriptPubKey=txinScriptPubKey,
-                sighashFlag=SIGHASH_ANYONECANPAY | SIGHASH_ALL)
-        return tx
-
-    def _createPartialCompleterSimple(self, txins: list, txinScripts: list, tx: CMutableTransaction) -> CMutableTransaction:
-        '''
-        simple version SIGHASH_ANYONECANPAY | SIGHASH_ALL
-        just adds an input for the EVR fee and signs it
-        '''
-        # todo, verify the last two outputs at somepoint before this
-        tx.vin.extend(txins)
-        startIndex = len(tx.vin) - len(txins)
-        for i, (txin, txinScriptPubKey) in (
-            enumerate(zip(tx.vin[startIndex:], txinScripts), start=startIndex)
-        ):
-            self._signInput(
-                tx=tx,
-                i=i,
-                txin=txin,
-                txinScriptPubKey=txinScriptPubKey,
-                sighashFlag=SIGHASH_ANYONECANPAY | SIGHASH_ALL)
-        return tx
-
     def _signInput(
         self,
         tx: CMutableTransaction,
@@ -528,39 +470,11 @@ class EvrmoreWallet(Wallet, RpcMethodsMixin):
             if str(e) != 'EvalScript: unsupported opcode 0xc0':
                 raise EvalScriptError(e)
 
-    # def _createPartialOriginator(self, txins: list, txinScripts: list, txouts: list) -> CMutableTransaction:
-    #    ''' not completed - complex version SIGHASH_ANYONECANPAY | SIGHASH_SINGLE '''
-    #    tx = CMutableTransaction(txins, txouts)
-    #    for i, (txin, txinScriptPubKey) in enumerate(zip(tx.vin, txinScripts)):
-    #        # Use SIGHASH_SINGLE for the originator's inputs
-    #        sighash_type = SIGHASH_SINGLE
-    #        sighash = SignatureHash(txinScriptPubKey, tx, i, sighash_type)
-    #        sig = self._privateKeyObj.sign(sighash) + bytes([sighash_type])
-    #        txin.scriptSig = CScript([sig, self._privateKeyObj.pub])
-    #    return tx
-    #
-    # def _createPartialCompleter(self, txins: list, txinScripts: list, txouts: list, tx: CMutableTransaction) -> CMutableTransaction:
-    #    ''' not completed '''
-    #    tx.vin.extend(txins)  # Add new inputs
-    #    tx.vout.extend(txouts)  # Add new outputs
-    #    # Sign new inputs with SIGHASH_ANYONECANPAY and possibly SIGHASH_SINGLE
-    #    # Assuming the completer's inputs start from len(tx.vin) - len(txins)
-    #    startIndex = len(tx.vin) - len(txins)
-    #    for i, (txin, txinScriptPubKey) in enumerate(zip(tx.vin[startIndex:], txinScripts), start=startIndex):
-    #        sighash_type = SIGHASH_ANYONECANPAY  # Or SIGHASH_ANYONECANPAY | SIGHASH_SINGLE
-    #        sighash = SignatureHash(txinScriptPubKey, tx, i, sighash_type)
-    #        sig = self._privateKeyObj.sign(sighash) + bytes([sighash_type])
-    #        txin.scriptSig = CScript([sig, self._privateKeyObj.pub])
-    #    return tx
-
     def _txToHex(self, tx: CMutableTransaction) -> str:
         return b2x(tx.serialize())
 
     def _serialize(self, tx: CMutableTransaction) -> bytes:
         return tx.serialize()
-
-    def _deserialize(self, serialTx: bytes) -> CMutableTransaction:
-        return CMutableTransaction.deserialize(serialTx)
 
     ### p2sh infrastructure ################################################################
 

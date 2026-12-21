@@ -177,22 +177,6 @@ class TransactionStruct():
             #'satori',
         }
 
-class TransactionResult():
-    def __init__(
-        self,
-        result: str = '',
-        success: bool = False,
-        tx: bytes = None,
-        msg: str = '',
-        reportedFeeSats: int = None
-    ):
-        self.result = result
-        self.success = success
-        self.tx = tx
-        self.msg = msg
-        self.reportedFeeSats = reportedFeeSats
-
-
 class TransactionFailure(Exception):
     '''
     unable to create a transaction for some reason

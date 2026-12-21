@@ -2,7 +2,7 @@ from typing import Union
 from ravencoin import SelectParams
 from ravencoin.wallet import P2PKHRavencoinAddress, CRavencoinAddress, CRavencoinSecret
 from ravencoin.core.scripteval import VerifyScript, SCRIPT_VERIFY_P2SH
-from ravencoin.core.script import CScript, OP_DUP, OP_HASH160, OP_EQUALVERIFY, OP_CHECKSIG, SignatureHash, SIGHASH_ALL, OP_RVN_ASSET, OP_DROP, OP_RETURN, SIGHASH_ANYONECANPAY
+from ravencoin.core.script import CScript, OP_DUP, OP_HASH160, OP_EQUALVERIFY, OP_CHECKSIG, SignatureHash, SIGHASH_ALL, OP_RVN_ASSET, OP_DROP, OP_RETURN
 from ravencoin.core import b2x, lx, COIN, COutPoint, CMutableTxOut, CMutableTxIn, CMutableTransaction, Hash160
 from ravencoin.core.scripteval import EvalScriptError
 from satorilib.electrumx import Electrumx
@@ -89,32 +89,6 @@ class RavencoinWallet(Wallet):
 
     def verify(self, message: str, sig: bytes, address: Union[str, None] = None):
         return verify(address=address or self.address, message=message, signature=sig)
-
-    def _checkSatoriValue(self, output: CMutableTxOut, amount: float=None) -> bool:
-        '''
-        returns true if the output is a satori output of self.mundoFee
-        '''
-        nextOne = False
-        for i, x in enumerate(output.scriptPubKey):
-            if nextOne:
-                # doesn't pad with 0s at the end
-                # b'rvnt\x06SATORI\x00\xe1\xf5\x05'
-                # b'rvnt\x06SATORI\x00\xe1\xf5\x05\x00\x00\x00\x00'
-                expected = bytes.fromhex(
-                    AssetTransaction.satoriHex(self.symbol) +
-                    TxUtils.padHexStringTo8Bytes(
-                        TxUtils.intToLittleEndianHex(
-                            TxUtils.asSats(amount or self.mundoFee))))
-                # handle both formats: with and without asset protocol
-                # length prefix byte
-                if x.startswith(expected):
-                    return True
-                if len(x) > 1 and x[1:].startswith(expected):
-                    return True
-                return False
-            if x == OP_RVN_ASSET:
-                nextOne = True
-        return False
 
     def _compileInputs(
         self,
@@ -266,37 +240,6 @@ class RavencoinWallet(Wallet):
                 sighashFlag=SIGHASH_ALL)
         return tx
 
-    def _createPartialOriginatorSimple(self, txins: list, txinScripts: list, txouts: list) -> CMutableTransaction:
-        ''' simple version SIGHASH_ANYONECANPAY | SIGHASH_ALL
-        Used for Mundo transactions where the completer adds inputs only. '''
-        tx = CMutableTransaction(txins, txouts)
-        for i, (txin, txinScriptPubKey) in enumerate(zip(txins, txinScripts)):
-            self._signInput(
-                tx=tx,
-                i=i,
-                txin=txin,
-                txinScriptPubKey=txinScriptPubKey,
-                sighashFlag=SIGHASH_ANYONECANPAY | SIGHASH_ALL)
-        return tx
-
-    def _createPartialCompleterSimple(self, txins: list, txinScripts: list, tx: CMutableTransaction) -> CMutableTransaction:
-        '''
-        simple version SIGHASH_ANYONECANPAY | SIGHASH_ALL
-        just adds an input for the RVN fee and signs it
-        '''
-        tx.vin.extend(txins)
-        startIndex = len(tx.vin) - len(txins)
-        for i, (txin, txinScriptPubKey) in (
-            enumerate(zip(tx.vin[startIndex:], txinScripts), start=startIndex)
-        ):
-            self._signInput(
-                tx=tx,
-                i=i,
-                txin=txin,
-                txinScriptPubKey=txinScriptPubKey,
-                sighashFlag=SIGHASH_ANYONECANPAY | SIGHASH_ALL)
-        return tx
-
     def _signInput(
         self,
         tx: CMutableTransaction,
@@ -318,36 +261,8 @@ class RavencoinWallet(Wallet):
             if str(e) != 'EvalScript: unsupported opcode 0xc0':
                 raise EvalScriptError(e)
 
-    # def _createPartialOriginator(self, txins: list, txinScripts: list, txouts: list) -> CMutableTransaction:
-    #    ''' not completed - complex version SIGHASH_ANYONECANPAY | SIGHASH_SINGLE '''
-    #    tx = CMutableTransaction(txins, txouts)
-    #    for i, (txin, txinScriptPubKey) in enumerate(zip(tx.vin, txinScripts)):
-    #        # Use SIGHASH_SINGLE for the originator's inputs
-    #        sighash_type = SIGHASH_SINGLE
-    #        sighash = SignatureHash(txinScriptPubKey, tx, i, sighash_type)
-    #        sig = self._privateKeyObj.sign(sighash) + bytes([sighash_type])
-    #        txin.scriptSig = CScript([sig, self._privateKeyObj.pub])
-    #    return tx
-    #
-    # def _createPartialCompleter(self, txins: list, txinScripts: list, txouts: list, tx: CMutableTransaction) -> CMutableTransaction:
-    #    ''' not completed '''
-    #    tx.vin.extend(txins)  # Add new inputs
-    #    tx.vout.extend(txouts)  # Add new outputs
-    #    # Sign new inputs with SIGHASH_ANYONECANPAY and possibly SIGHASH_SINGLE
-    #    # Assuming the completer's inputs start from len(tx.vin) - len(txins)
-    #    startIndex = len(tx.vin) - len(txins)
-    #    for i, (txin, txinScriptPubKey) in enumerate(zip(tx.vin[startIndex:], txinScripts), start=startIndex):
-    #        sighash_type = SIGHASH_ANYONECANPAY  # Or SIGHASH_ANYONECANPAY | SIGHASH_SINGLE
-    #        sighash = SignatureHash(txinScriptPubKey, tx, i, sighash_type)
-    #        sig = self._privateKeyObj.sign(sighash) + bytes([sighash_type])
-    #        txin.scriptSig = CScript([sig, self._privateKeyObj.pub])
-    #    return tx
-
     def _txToHex(self, tx: CMutableTransaction) -> str:
         return b2x(tx.serialize())
 
     def _serialize(self, tx: CMutableTransaction) -> bytes:
         return tx.serialize()
-
-    def _deserialize(self, serialTx: bytes) -> CMutableTransaction:
-        return CMutableTransaction.deserialize(serialTx)
