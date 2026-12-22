@@ -121,8 +121,8 @@ class DatastreamObservation:
     # (central's games); None names none, and it is left out of the event.
     game: str | None = None
     # A prediction's 80% range, `[low, high]`: where the neuron expects the
-    # value 8 times in 10 (the 10% and the 90% point), sent when the game
-    # asks for one. None sends none, and it is left out of the event.
+    # value 8 times in 10 (the 10% and the 90% point), whatever the
+    # game. None sends none, and it is left out of the event.
     range: list | None = None
 
     def to_dict(self) -> dict[str, Any]:
