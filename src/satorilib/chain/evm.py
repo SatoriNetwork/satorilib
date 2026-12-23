@@ -16,6 +16,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _hex0x(b) -> str:
+    h = b.hex()
+    return h if h.startswith("0x") else "0x" + h
+
+
 class EvmClient:
     """A thin web3 wrapper: read (`call_raw`, `contract().functions...call()`)
     and write (`send`) EVM contract functions with one shared, tested tx path.
@@ -67,7 +72,10 @@ class EvmClient:
         from it) OR a raw (`to`, `data`) pair. Signs with `private_key` or the
         client's key. `gas_pad` is added to the gas estimate: a SATORI payment
         into a staked wallet runs the token's hook, which a bare estimate can
-        starve. Raises on missing key or on-chain revert."""
+        starve. Raises on missing key or on-chain revert. An error that leaves
+        the outcome unknown (the transaction was handed to the node, and that
+        call or the wait for its receipt raised) carries its hash as
+        `tx_hash`."""
         key = private_key or self._private_key
         if not key:
             raise RuntimeError("no signing key for send")
@@ -92,11 +100,19 @@ class EvmClient:
             tx["gas"] = self.w3.eth.estimate_gas(tx)
         tx["gas"] += int(gas_pad)
         signed = account.sign_transaction(tx)
-        txhash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+        try:
+            txhash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+        except Exception as e:
+            # the node may have taken it before the call failed
+            e.tx_hash = _hex0x(signed.hash)
+            raise
         self._next_nonce[account.address] = nonce + 1
-        receipt = self.w3.eth.wait_for_transaction_receipt(txhash)
-        h = txhash.hex()
-        h = h if h.startswith("0x") else "0x" + h
+        h = _hex0x(txhash)
+        try:
+            receipt = self.w3.eth.wait_for_transaction_receipt(txhash)
+        except Exception as e:
+            e.tx_hash = h
+            raise
         if receipt.status != 1:
             raise RuntimeError(f"transaction reverted: {h}")
         return h

@@ -207,3 +207,56 @@ def test_read_channel():
     assert (ch['grace'], ch['payout'], ch['grace_ends_at']) == (3 * 86400, '0x' + '5' * 40, 1_792_100_000 + 3 * 86400)
     client._contract.held[CH] = (ZERO, 0, ZERO, 0, ZERO, 0, False, ZERO)
     assert chans.read_channel(CH) is None
+
+
+# ── an open whose outcome is not known says which transaction it was ──────────
+
+def _unknown(tx_hash='0xfeed'):
+    err = TimeoutError('no receipt')
+    err.tx_hash = tx_hash
+    return err
+
+
+def _opening(permit, send):
+    """PaymentChannels about to open, with or without a permit, over a client whose send is `send`."""
+    contract = _Contract({})
+    contract.functions.openWithPermit = lambda *a: 'openWithPermit'
+    contract.functions.open = lambda *a: 'open'
+    client = _Client(contract)
+    client.send = send
+    chans = PaymentChannels(client, CHAIN, token='0x' + '4' * 40, settle_tries=1, settle_wait=0)
+    signed = {'deadline': 1, 'v': 27, 'r': b'\x01' * 32, 's': b'\x01' * 32}
+    chans._permit = lambda account, value: signed if permit else None
+    token = SimpleNamespace(functions=SimpleNamespace(
+        allowance=lambda owner, spender: _Fn(0), approve=lambda spender, value: 'approve'))
+    chans._erc20 = lambda: token
+    return chans
+
+
+def _send_failing_on(name, err):
+    def send(fn, private_key=None, gas_pad=0):
+        if fn == name:
+            raise err
+        return '0xhash'
+    return send
+
+
+@pytest.mark.parametrize('permit, name', [(True, 'openWithPermit'), (False, 'open')])
+def test_an_open_sent_with_no_known_outcome_keeps_its_hash(permit, name):
+    with pytest.raises(ChannelError, match='no receipt') as e:
+        _opening(permit, _send_failing_on(name, _unknown())).open_channel(KEY, SIGNER, '0x' + '2' * 40, 100)
+    assert e.value.tx_hash == '0xfeed'
+
+
+def test_an_approve_with_no_known_outcome_gives_no_hash():
+    with pytest.raises(ChannelError, match='no receipt') as e:
+        _opening(False, _send_failing_on('approve', _unknown())).open_channel(KEY, SIGNER, '0x' + '2' * 40, 100)
+    assert e.value.tx_hash is None
+
+
+def test_an_open_refused_before_it_was_sent_gives_no_hash():
+    with pytest.raises(ChannelError) as e:
+        _opening(True, _send_failing_on('openWithPermit', RuntimeError('would revert'))).open_channel(
+            KEY, SIGNER, '0x' + '2' * 40, 100)
+    assert e.value.tx_hash is None
+    assert ChannelError('as it is').tx_hash is None

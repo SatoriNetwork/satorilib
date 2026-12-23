@@ -87,7 +87,10 @@ TOKEN_ABI = [
 
 
 class ChannelError(Exception):
-    """An error in plain words; `reason` is the contract's error name (or ours)."""
+    """An error in plain words; `reason` is the contract's error name (or ours).
+    `tx_hash` is set when a transaction was sent and its outcome is not known."""
+
+    tx_hash = None
 
     def __init__(self, message, reason=None):
         super().__init__(message)
@@ -141,7 +144,11 @@ def channel_error_text(err) -> str:
 
 
 def _plain(err):
-    return err if isinstance(err, ChannelError) else ChannelError(channel_error_text(err), reason=revert_name(err))
+    if isinstance(err, ChannelError):
+        return err
+    plain = ChannelError(channel_error_text(err), reason=revert_name(err))
+    plain.tx_hash = getattr(err, 'tx_hash', None)
+    return plain
 
 
 def _amount(x, what='The amount', positive=False) -> int:
@@ -348,7 +355,11 @@ class PaymentChannels:
         allowance = lambda: int(t.functions.allowance(account.address, spender).call())
         if allowance() >= value:
             return None
-        h = self.client.send(t.functions.approve(spender, value), private_key=account.key, gas_pad=HOOK_GAS)
+        try:
+            h = self.client.send(t.functions.approve(spender, value), private_key=account.key, gas_pad=HOOK_GAS)
+        except Exception as e:
+            e.tx_hash = None  # no channel can come of an approve: only the open's own hash is passed on
+            raise
         tries, wait = self._settle
         for _ in range(tries):
             try:
