@@ -114,3 +114,20 @@ def test_an_error_before_the_send_and_a_revert_carry_no_hash():
     with pytest.raises(RuntimeError, match="reverted: 0x01") as e:
         c.send(to=TO, data="0x")
     assert not hasattr(e.value, "tx_hash")
+
+
+def test_a_send_the_node_refuses_for_want_of_funds_carries_no_hash():
+    c = _hashed(_client(1))
+    c.w3.eth.send_raw_transaction = _raiser(
+        ValueError({"code": -32000, "message": "Insufficient funds for gas * price + value"}))
+    with pytest.raises(ValueError) as e:
+        c.send(to=TO, data="0x")
+    assert not hasattr(e.value, "tx_hash")
+
+
+def test_a_send_the_node_says_it_knows_carries_the_hash():
+    c = _hashed(_client(1))
+    c.w3.eth.send_raw_transaction = _raiser(ValueError({"code": -32000, "message": "already known"}))
+    with pytest.raises(ValueError) as e:
+        c.send(to=TO, data="0x")
+    assert e.value.tx_hash == "0x" + "ab" * 32

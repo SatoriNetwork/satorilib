@@ -75,7 +75,8 @@ class EvmClient:
         starve. Raises on missing key or on-chain revert. An error that leaves
         the outcome unknown (the transaction was handed to the node, and that
         call or the wait for its receipt raised) carries its hash as
-        `tx_hash`."""
+        `tx_hash`. A node that answers "insufficient funds" did not take it:
+        that error carries none."""
         key = private_key or self._private_key
         if not key:
             raise RuntimeError("no signing key for send")
@@ -104,7 +105,8 @@ class EvmClient:
             txhash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
         except Exception as e:
             # the node may have taken it before the call failed
-            e.tx_hash = _hex0x(signed.hash)
+            if "insufficient funds" not in str(e).lower():
+                e.tx_hash = _hex0x(signed.hash)
             raise
         self._next_nonce[account.address] = nonce + 1
         h = _hex0x(txhash)
