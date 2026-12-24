@@ -453,18 +453,32 @@ class SatoriServerClient(object):
                 'unable to set reward address; try again Later.', e, color='yellow')
             return False, ''
 
-    def reportInputs(self, uses: dict) -> Union[dict, None]:
+    def reportInputs(self, uses: dict, more: Union[dict, None] = None) -> Union[dict, None]:
         """Tell central the streams this neuron's models take as inputs,
         {stream name: [input stream names]} (an empty list: none any more),
         with the neuron's login (POST /api/v1/inputs/report). Returns what
         central stored, {stream: [inputs]}; None where the call failed or
-        central does not know the call (an older central)."""
-        try:
-            response = self._makeAuthenticatedCall(
+        central does not know the call (an older central).
+
+        `more`: what a newer central also takes of a stream, {stream name:
+        {'error': its model's check, 'profile': [what its correlation
+        profile says of other streams]}} (central-lite src/utils/inputs.py).
+        A central that knows the call and not this is told `uses` alone."""
+        def post(body):
+            return self._makeAuthenticatedCall(
                 function=requests.post,
                 endpoint='/api/v1/inputs/report',
-                payload=json.dumps(uses),
+                payload=json.dumps(body),
                 raiseForStatus=False)
+        try:
+            if more:
+                response = post({'v': 2, 'streams': {
+                    stream: {'used': uses.get(stream, []), **(more.get(stream) or {})}
+                    for stream in sorted({*uses, *more})}})
+                if response.status_code == 422:
+                    response = post(uses)
+            else:
+                response = post(uses)
             if response.status_code != 200:
                 return None
             stored = response.json().get('stored')

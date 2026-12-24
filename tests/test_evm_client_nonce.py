@@ -4,6 +4,8 @@ last send (central's root publish then mintDevFee hit "nonce too low")."""
 
 from types import SimpleNamespace
 
+import pytest
+
 from satorilib.chain.evm import EvmClient
 
 
@@ -66,3 +68,66 @@ def test_gas_pad_is_added_to_the_estimate():
     c.send(to=TO, data="0x", gas_pad=500_000)
     c.send(to=TO, data="0x")
     assert [tx["gas"] for tx in signed] == [521_000, 21_000]
+
+
+# ── a send whose outcome is not known says which transaction it was ───────────
+
+def _raiser(err):
+    def f(*args, **kwargs):
+        raise err
+    return f
+
+
+def _hashed(c):
+    """The stub's account, its signed transaction carrying its hash as eth-account's does."""
+    c.w3.eth.account = SimpleNamespace(from_key=lambda key: SimpleNamespace(
+        address=_Account.address,
+        sign_transaction=lambda tx: SimpleNamespace(raw_transaction=tx["nonce"], hash=b"\xab" * 32)))
+    return c
+
+
+def test_a_raising_send_raw_transaction_carries_the_signed_hash():
+    c = _hashed(_client(1))
+    c.w3.eth.send_raw_transaction = _raiser(ConnectionError("lost"))
+    with pytest.raises(ConnectionError, match="lost") as e:
+        c.send(to=TO, data="0x")
+    assert e.value.tx_hash == "0x" + "ab" * 32
+
+
+def test_a_raising_receipt_wait_carries_the_hash():
+    c = _client(1)
+    c.w3.eth.wait_for_transaction_receipt = _raiser(TimeoutError("no receipt"))
+    with pytest.raises(TimeoutError, match="no receipt") as e:
+        c.send(to=TO, data="0x")
+    assert e.value.tx_hash == "0x01"
+
+
+def test_an_error_before_the_send_and_a_revert_carry_no_hash():
+    c = _client(1)
+    c.w3.eth.estimate_gas = _raiser(ValueError("would revert"))
+    with pytest.raises(ValueError) as e:
+        c.send(to=TO, data="0x")
+    assert not hasattr(e.value, "tx_hash") and c.w3.eth.sent == []
+
+    c = _client(1)
+    c.w3.eth.wait_for_transaction_receipt = lambda h: SimpleNamespace(status=0)
+    with pytest.raises(RuntimeError, match="reverted: 0x01") as e:
+        c.send(to=TO, data="0x")
+    assert not hasattr(e.value, "tx_hash")
+
+
+def test_a_send_the_node_refuses_for_want_of_funds_carries_no_hash():
+    c = _hashed(_client(1))
+    c.w3.eth.send_raw_transaction = _raiser(
+        ValueError({"code": -32000, "message": "Insufficient funds for gas * price + value"}))
+    with pytest.raises(ValueError) as e:
+        c.send(to=TO, data="0x")
+    assert not hasattr(e.value, "tx_hash")
+
+
+def test_a_send_the_node_says_it_knows_carries_the_hash():
+    c = _hashed(_client(1))
+    c.w3.eth.send_raw_transaction = _raiser(ValueError({"code": -32000, "message": "already known"}))
+    with pytest.raises(ValueError) as e:
+        c.send(to=TO, data="0x")
+    assert e.value.tx_hash == "0x" + "ab" * 32
