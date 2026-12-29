@@ -14,7 +14,7 @@ import pytest
 from nostr_sdk import Event
 
 from satorilib.server.nostr_proof import nostrProof, signedPost
-from satorilib.server.server import SatoriServerClient
+from satorilib.server.server import SatoriServerClient, registerProof
 from satorilib.wallet.evrmore.identity import EvrmoreIdentity
 from satorilib.wallet.evrmore.wallet import EvrmoreWallet
 from satorilib.wallet.link import ALIAS_REPORT
@@ -161,3 +161,37 @@ def test_a_proof_that_cannot_be_made_costs_no_register_and_tells_no_secret(tmp_p
     heard = said()
     assert "Nostr key's proof was not made" in heard
     assert secret not in heard
+
+
+@pytest.mark.parametrize('typed,named', [
+    ('HTTPS://Central.TEST', 'https://central.test'),
+    ('https://central.test:443', 'https://central.test'),
+    ('http://Central.TEST:80', 'http://central.test'),
+    ('https://Central.TEST:8443', 'https://central.test:8443')])
+def test_however_its_address_was_typed_the_proof_names_the_url_central_expects(tmp_path, typed, named):
+    '''Central takes a proof whose `u` is its public URL and the path, to the letter. nostrProof names it so for
+    every caller, and only that changes: the request goes to the address as typed.'''
+    _, header = nostrProof(SECRET, typed + '/api/v1/peer/register', ALIAS, CHALLENGE)
+    url, sent = _register(_client(tmp_path, url=typed), nostrPubkey=PUBKEY, nostrSecret=SECRET)
+    assert url == typed + '/api/v1/peer/register'
+    for authorization in (header, sent['headers']['Authorization']):
+        assert ['u', named + '/api/v1/peer/register'] in [tag.to_vec() for tag in _event(authorization).tags()]
+
+
+# registerProof: what the neuron's web register, which posts for itself, adds too ##
+
+
+def test_register_proof_is_the_header_and_body_a_register_adds():
+    added, post = registerProof(PUBKEY, SECRET, URL, ALIAS, CHALLENGE)
+    assert set(added) == {'Authorization', 'Content-Type'} and added['Content-Type'] == 'application/json'
+    assert post == {'data': VECTOR_BODY}
+    assert _event(added['Authorization']).author().to_hex() == PUBKEY
+
+
+@pytest.mark.parametrize('nostrPubkey,nostrSecret,challenge', [
+    (PUBKEY, None, CHALLENGE), (PUBKEY, '', CHALLENGE), (None, SECRET, CHALLENGE), (PUBKEY, SECRET, None),
+    (PUBKEY, 'zz' * 32, CHALLENGE)],
+    ids=['no secret', 'empty secret', 'no key named', 'no challenge', 'not a key'])
+def test_register_proof_adds_nothing_when_there_can_be_no_proof(said, nostrPubkey, nostrSecret, challenge):
+    assert registerProof(nostrPubkey, nostrSecret, URL, ALIAS, challenge) == ({}, {})
+    assert 'zz' * 32 not in said()

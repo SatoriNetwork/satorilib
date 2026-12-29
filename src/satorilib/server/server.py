@@ -9,6 +9,34 @@ from satorilib.wallet import Wallet
 from satorilib.concepts.structs import Stream
 
 
+def registerProof(
+    nostrPubkey: str,
+    nostrSecret: str,
+    url: str,
+    aliasPubkey: str,
+    challenge: str,
+) -> tuple:
+    '''What a register POSTed to `url` adds to prove the Nostr key it names
+    (`nostrPubkey`, its secret `nostrSecret`): (headers, keyword arguments of
+    the post), see satorilib.server.nostr_proof. Both are empty, and the
+    register goes as without a proof, when it names no key, has no secret or
+    no challenge, or the proof cannot be made.
+    '''
+    if nostrPubkey and nostrSecret and challenge:
+        try:
+            from satorilib.server.nostr_proof import nostrProof
+            body, authorization = nostrProof(
+                nostrSecret, url, aliasPubkey, challenge)
+            return ({'Authorization': authorization,
+                     'Content-Type': 'application/json'}, {'data': body})
+        except Exception as e:
+            # by its type alone: the error's text may quote the secret
+            logging.warning(
+                f"the Nostr key's proof was not made ({type(e).__name__}): "
+                'registering without it')
+    return {}, {}
+
+
 class SatoriServerClient(object):
     def __init__(
         self,
@@ -273,18 +301,9 @@ class SatoriServerClient(object):
         headers['message'] = challenge
         headers['signature'] = self.alias.ethSign(challenge)
         url = self.url + '/api/v1/peer/register'
-        proof = {}
-        if nostrPubkey and nostrSecret:
-            try:
-                from satorilib.server.nostr_proof import nostrProof
-                proof['data'], headers['Authorization'] = nostrProof(
-                    nostrSecret, url, self.alias.pubkey, challenge)
-                headers['Content-Type'] = 'application/json'
-            except Exception as e:
-                # by its type alone: the error's text may quote the secret
-                logging.warning(
-                    f"the Nostr key's proof was not made ({type(e).__name__}): "
-                    'registering without it')
+        added, proof = registerProof(
+            nostrPubkey, nostrSecret, url, self.alias.pubkey, challenge)
+        headers.update(added)
         response = requests.post(url, headers=headers, timeout=10, **proof)
         if response.status_code != 200:
             raise Exception(

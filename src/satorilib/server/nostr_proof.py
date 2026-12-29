@@ -4,6 +4,8 @@ The one builder of these events here and in the neuron (satorineuron/ingest.py).
 import base64
 import hashlib
 import json
+import re
+from urllib.parse import urlsplit
 
 from nostr_sdk import EventBuilder, Keys, Kind, Tag, Timestamp
 
@@ -41,6 +43,14 @@ def nostrProof(
     register is POSTed to `url` with them. The body names the alias and the
     register's challenge; `secretHex` is the key in the register's
     `nostr-pubkey`.
+
+    Central takes a proof that names its public url to the letter, so the url
+    is signed with its host in small letters and without a default port,
+    however Central's address was typed.
     '''
+    at = urlsplit(url)
+    host = re.sub({'https': ':443$', 'http': ':80$'}.get(
+        at.scheme, '$'), '', at.netloc.lower())
     return signedPost(
-        secretHex, url, {'alias-pubkey': aliasPubkey, 'challenge': challenge}, now)
+        secretHex, at._replace(netloc=host).geturl(),
+        {'alias-pubkey': aliasPubkey, 'challenge': challenge}, now)
