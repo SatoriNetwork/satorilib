@@ -23,7 +23,7 @@ import yaml
 from eth_account import Account
 from eth_account.messages import encode_defunct
 
-from satorilib.server.server import SatoriServerClient
+from satorilib.server.server import SatoriServerClient, registerRetry
 from satorilib.wallet.evrmore.identity import EvrmoreIdentity
 from satorilib.wallet.evrmore.wallet import EvrmoreWallet
 from satorilib.wallet.link import (
@@ -196,3 +196,64 @@ def test_checkin_says_whether_central_took_the_registration(alias):
     with patch("satorilib.server.server.requests.post", side_effect=OSError("no route")), \
             patch.object(client, "_getChallenge", return_value="c"):
         assert client.checkin(nostrPubkey=NOSTR)["registered"] is False
+
+
+# the proof, and asking again ##############################################
+
+NO_PROOF = "moving this alias to another wallet needs the alias's signature of a challenge: "
+
+
+@pytest.mark.parametrize("challenge", [
+    MagicMock(status_code=503), MagicMock(status_code=200, json=lambda: {}), OSError("no route")],
+    ids=["refused", "empty", "unreachable"])
+def test_without_a_challenge_register_sends_no_time_in_a_proofs_place(alias, challenge):
+    client = SatoriServerClient(alias=alias, url=CENTRAL)
+    with patch("satorilib.server.server.requests.get", side_effect=[challenge]), \
+            patch("satorilib.server.server.requests.post", return_value=_answer({"success": True})) as post:
+        client.register(nostrPubkey=NOSTR, nostrSecret="5e" * 32)
+    assert not {"message", "signature", "Authorization"} & set(post.call_args.kwargs["headers"])
+    assert "data" not in post.call_args.kwargs
+
+
+def test_login_and_the_legacy_auth_still_take_the_time_for_a_challenge(alias):
+    client = SatoriServerClient(alias=alias, url=CENTRAL)
+    with patch("satorilib.server.server.requests.get", side_effect=OSError("no route")):
+        assert float(client._getChallenge()) > 0
+        assert client._getChallenge(fallback=False) is None
+
+
+@pytest.mark.parametrize("status, linkError, again", [
+    (200, None, False),
+    (200, NO_PROOF + "none sent (message, signature)", True),
+    (200, NO_PROOF + "the challenge is unknown or expired", True),
+    (200, NO_PROOF + "the signature is not by this alias", False),
+    (200, NO_PROOF + "the signature cannot be checked: bad", False),
+    (200, "the link is older than the one held for this alias", False),
+    (200, "this alias is a wallet with aliases of its own", False),
+    (200, "the wallet conflicts with another peer's keys", False),
+    (None, None, True),
+    (400, None, True),
+    (401, None, True),
+    (429, None, True),
+    (500, None, True),
+    (503, None, True),
+    (409, None, False),
+])
+def test_which_register_answers_a_retry_mends(status, linkError, again):
+    assert registerRetry(status, linkError) is again
+
+
+@pytest.mark.parametrize("post, again", [
+    ({"return_value": _answer({"success": True})}, False),
+    ({"return_value": _answer({"success": True, "wallet_link_error": NO_PROOF + "none sent (message, signature)"})},
+     True),
+    ({"return_value": MagicMock(status_code=401, text="needs its own signature")}, True),
+    ({"return_value": MagicMock(status_code=409, text="taken")}, False),
+    ({"return_value": MagicMock(status_code=502, text="bad gateway")}, True),
+    ({"side_effect": OSError("no route")}, True),
+], ids=["linked", "want of proof", "401", "409", "502", "no answer"])
+def test_checkin_says_whether_to_ask_again(alias, post, again):
+    client = SatoriServerClient(alias=alias, url=CENTRAL)
+    with patch("satorilib.server.server.requests.post", **post), \
+            patch.object(client, "_getChallenge", return_value="c"):
+        assert client.checkin()["retry"] is again

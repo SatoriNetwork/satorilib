@@ -37,6 +37,32 @@ def registerProof(
     return {}, {}
 
 
+# Central's two reasons for refusing a link for want of the alias's proof that
+# another challenge mends (central src/utils/alias_proof.py).
+_ANOTHER_CHALLENGE_MENDS = ('none sent (message, signature)', 'the challenge is unknown or expired')
+
+
+class RegisterRefused(Exception):
+    """Central's answer to a register that is not a 200."""
+
+    def __init__(self, status: int, text: str):
+        super().__init__(f'peer registration failed ({status}): {text}')
+        self.status = status
+
+
+def registerRetry(status: Union[int, None], walletLinkError: Union[str, None] = None) -> bool:
+    """Whether to ask again after a register: `status` is the answer's HTTP
+    status (None: no answer), walletLinkError a 200's wallet_link_error.
+
+    After a 200, only for a link refused for want of the proof that another
+    challenge mends: no retry mends another refused link. After any other
+    status, and no answer, yes, but not after a 409: the alias is another's.
+    """
+    if status == 200:
+        return bool(walletLinkError) and walletLinkError.endswith(_ANOTHER_CHALLENGE_MENDS)
+    return status != 409
+
+
 class SatoriServerClient(object):
     def __init__(
         self,
@@ -61,27 +87,26 @@ class SatoriServerClient(object):
     def setTopicTime(self, topic: str):
         self.topicTime[topic] = time.time()
 
-    def _getChallenge(self):
-        """Get challenge token from central-lite or fallback to timestamp."""
+    def _getChallenge(self, fallback: bool = True) -> Union[str, None]:
+        """A challenge from the server. With none to be had: the time, which the
+        legacy auth takes, or None without `fallback` (register, where only a
+        challenge of the server's makes a proof)."""
         try:
             response = requests.get(self.url + '/api/v1/auth/challenge', timeout=10)
             if response.status_code == 200:
                 challenge = response.json().get('challenge')
                 if challenge:
                     return challenge
-                else:
-                    logging.warning(
-                        'Challenge endpoint returned empty challenge, using timestamp fallback',
-                        color='yellow')
+                problem = 'an empty challenge'
             else:
-                logging.warning(
-                    f'Challenge endpoint returned status {response.status_code}, using timestamp fallback',
-                    color='yellow')
+                problem = f'status {response.status_code}'
         except Exception as e:
-            logging.warning(
-                f'Failed to fetch challenge from server: {str(e)}. Using timestamp fallback.',
-                color='yellow')
-        return str(time.time())
+            problem = str(e)
+        logging.warning(
+            f'no challenge from the server ({problem})'
+            + (', using the timestamp' if fallback else ''),
+            color='yellow')
+        return str(time.time()) if fallback else None
 
     def _login_with_jwt(self):
         """Perform JWT login with an EIP-191 signature by the alias."""
@@ -278,8 +303,9 @@ class SatoriServerClient(object):
         see satorilib.wallet.link) when there is one, and the alias's proof:
         message (a fresh challenge, used up by the register) and signature
         (the alias's EIP-191 signature of it). Central needs the proof to move
-        the alias to another wallet or replace its Nostr key. Without a link
-        the alias registers alone.
+        the alias to another wallet or replace its Nostr key. With no
+        challenge to be had, neither is sent. Without a link the alias
+        registers alone.
 
         With nostrSecret, nostrPubkey's secret (hex), the register also carries
         that key's proof (satorilib.server.nostr_proof): an Authorization
@@ -288,7 +314,7 @@ class SatoriServerClient(object):
 
         Returns the answer: wallet_address is the linked wallet's Base
         address (or None), and wallet_link_error says why a sent link was
-        not accepted. Raises on a refusal or no answer.
+        not accepted. Raises on no answer, and RegisterRefused on a refusal.
         """
         from satorilib.wallet.link import ALIAS_REPORT, linkHeaders
         headers = {'alias-pubkey': self.alias.pubkey, **ALIAS_REPORT}
@@ -297,17 +323,17 @@ class SatoriServerClient(object):
         if version:
             headers['neuron-version'] = version
         headers.update(linkHeaders(walletLink))
-        challenge = self._getChallenge()
-        headers['message'] = challenge
-        headers['signature'] = self.alias.ethSign(challenge)
         url = self.url + '/api/v1/peer/register'
+        challenge = self._getChallenge(fallback=False)
+        if challenge:
+            headers['message'] = challenge
+            headers['signature'] = self.alias.ethSign(challenge)
         added, proof = registerProof(
             nostrPubkey, nostrSecret, url, self.alias.pubkey, challenge)
         headers.update(added)
         response = requests.post(url, headers=headers, timeout=10, **proof)
         if response.status_code != 200:
-            raise Exception(
-                f'peer registration failed ({response.status_code}): {response.text}')
+            raise RegisterRefused(response.status_code, response.text)
         return response.json()
 
     def checkin(
@@ -321,25 +347,27 @@ class SatoriServerClient(object):
         and the Nostr key's proof when handed nostrSecret; see register).
 
         The answer carries walletAddress (the linked wallet's Base address, or
-        None), walletLinkError (why a sent link was refused, or None) and
+        None), walletLinkError (why a sent link was refused, or None),
         registered (False when central could not be reached or refused the
-        registration: the caller tries again).
+        registration) and retry (the caller asks again: see registerRetry).
         """
         challenge = self._getChallenge()
         answer = {}
         registered = False
+        status = None
         try:
             answer = self.register(
                 walletLink=walletLink,
                 nostrPubkey=nostrPubkey,
                 version=version,
                 nostrSecret=nostrSecret) or {}
-            registered = True
+            registered, status = True, 200
             if answer.get('wallet_link_error'):
                 logging.warning(
                     f"the Satori Network did not accept the wallet's link: "
                     f"{answer.get('wallet_link_error')}")
         except Exception as e:
+            status = getattr(e, 'status', None)
             logging.warning(f'peer registration error: {e}')
         self.lastCheckin = time.time()
         return {
@@ -348,6 +376,7 @@ class SatoriServerClient(object):
                 'rewardaddress': None,
             },
             'registered': registered,
+            'retry': registerRetry(status, answer.get('wallet_link_error')),
             'walletAddress': answer.get('wallet_address'),
             'walletLinkError': answer.get('wallet_link_error'),
             'key': challenge,
