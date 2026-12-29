@@ -29,11 +29,13 @@ def ingest():
     """Ingest's own `event` and `neuron` modules."""
     if not (INGEST_DIR / "satori_ingest" / "event.py").exists():
         pytest.skip(f"no Ingest code at {INGEST_DIR} (SATORI_INGEST_DIR)")
-    sys.path.insert(0, str(INGEST_DIR))
+    added = [str(INGEST_DIR), str(INGEST_DIR.parent)]     # its identity.py takes NIP-98's verifier from Central's src
+    sys.path[:0] = added
     try:
         from satori_ingest import event, neuron
     finally:
-        sys.path.remove(str(INGEST_DIR))
+        for path in added:
+            sys.path.remove(path)
     return event, neuron
 
 

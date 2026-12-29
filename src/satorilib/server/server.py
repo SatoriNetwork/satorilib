@@ -240,6 +240,7 @@ class SatoriServerClient(object):
         walletLink: Union[dict, None] = None,
         nostrPubkey: str = None,
         version: str = None,
+        nostrSecret: str = None,
     ) -> dict:
         """Register the alias with the Satori Network (POST /api/v1/peer/register).
 
@@ -251,6 +252,11 @@ class SatoriServerClient(object):
         (the alias's EIP-191 signature of it). Central needs the proof to move
         the alias to another wallet or replace its Nostr key. Without a link
         the alias registers alone.
+
+        With nostrSecret, nostrPubkey's secret (hex), the register also carries
+        that key's proof (satorilib.server.nostr_proof): an Authorization
+        header and a body over the same challenge. Central ignores a wrong one,
+        and with none, or if it cannot be made, the register is as without it.
 
         Returns the answer: wallet_address is the linked wallet's Base
         address (or None), and wallet_link_error says why a sent link was
@@ -266,10 +272,20 @@ class SatoriServerClient(object):
         challenge = self._getChallenge()
         headers['message'] = challenge
         headers['signature'] = self.alias.ethSign(challenge)
-        response = requests.post(
-            self.url + '/api/v1/peer/register',
-            headers=headers,
-            timeout=10)
+        url = self.url + '/api/v1/peer/register'
+        proof = {}
+        if nostrPubkey and nostrSecret:
+            try:
+                from satorilib.server.nostr_proof import nostrProof
+                proof['data'], headers['Authorization'] = nostrProof(
+                    nostrSecret, url, self.alias.pubkey, challenge)
+                headers['Content-Type'] = 'application/json'
+            except Exception as e:
+                # by its type alone: the error's text may quote the secret
+                logging.warning(
+                    f"the Nostr key's proof was not made ({type(e).__name__}): "
+                    'registering without it')
+        response = requests.post(url, headers=headers, timeout=10, **proof)
         if response.status_code != 200:
             raise Exception(
                 f'peer registration failed ({response.status_code}): {response.text}')
@@ -280,8 +296,10 @@ class SatoriServerClient(object):
         walletLink: Union[dict, None] = None,
         nostrPubkey: str = None,
         version: str = None,
+        nostrSecret: str = None,
     ) -> dict:
-        """Check in with central: register the alias (with the wallet's link when given).
+        """Check in with central: register the alias (with the wallet's link when given,
+        and the Nostr key's proof when handed nostrSecret; see register).
 
         The answer carries walletAddress (the linked wallet's Base address, or
         None), walletLinkError (why a sent link was refused, or None) and
@@ -295,7 +313,8 @@ class SatoriServerClient(object):
             answer = self.register(
                 walletLink=walletLink,
                 nostrPubkey=nostrPubkey,
-                version=version) or {}
+                version=version,
+                nostrSecret=nostrSecret) or {}
             registered = True
             if answer.get('wallet_link_error'):
                 logging.warning(
