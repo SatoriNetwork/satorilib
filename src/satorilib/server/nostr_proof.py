@@ -4,7 +4,6 @@ The one builder of these events here and in the neuron (satorineuron/ingest.py).
 import base64
 import hashlib
 import json
-import re
 from urllib.parse import urlsplit
 
 from nostr_sdk import EventBuilder, Keys, Kind, Tag, Timestamp
@@ -49,8 +48,8 @@ def nostrProof(
     however Central's address was typed.
     '''
     at = urlsplit(url)
-    host = re.sub({'https': ':443$', 'http': ':80$'}.get(
-        at.scheme, '$'), '', at.netloc.lower())
+    host = at.netloc.lower().removesuffix(
+        {'https': ':443', 'http': ':80'}.get(at.scheme, ''))
     return signedPost(
         secretHex, at._replace(netloc=host).geturl(),
         {'alias-pubkey': aliasPubkey, 'challenge': challenge}, now)
