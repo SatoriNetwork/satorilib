@@ -72,6 +72,9 @@ FILTER_CHUNK_SIZE = 200
 # for nothing. Requests of many names are kept well below it.
 REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
+# An _InboundQueue's: weighed bytes (_weight) and seconds.
+QUEUE_BYTE_LIMIT = 8 * 1024 * 1024
+DROP_WARN_EVERY = 600
 
 # The nostr-sdk Clients no SatoriNostr is using. A Client that is let go of is
 # sometimes never freed by its Rust side (~6.17 MB left behind each time; it
@@ -100,6 +103,77 @@ def _d_tag(event: Event) -> str:
 def _is_tombstone(event: Event) -> bool:
     """True when the event carries ["status", "deleted"] (a tag with more after it counts, as the app reads it)."""
     return any(t.to_vec()[:2] == ["status", "deleted"] for t in event.tags())
+
+
+def _weight(item) -> int:
+    """No less than what `item` holds in memory, read off its repr: 4 bytes a
+    character (Python's widest), 96 for each of , : [ since each can be one
+    more object, and 256 for each { since a dict is the largest of them.
+    One nested too deep for repr() weighs more than a queue holds."""
+    try:
+        text = repr(item)
+    except RecursionError:
+        return QUEUE_BYTE_LIMIT + 1
+    return (1024 + 4 * len(text) + 96 * sum(map(text.count, ",:["))
+            + 256 * text.count("{"))
+
+
+class _InboundQueue(asyncio.Queue):
+    """Inbound events of one kind, QUEUE_BYTE_LIMIT of them unread at most.
+
+    Past that the oldest are dropped, whoever sent them, until the rest fit,
+    so a reader that far behind can lose events nothing later replaces. One
+    that alone is more (or too deep to weigh) is not kept, so put() never
+    waits. `dropped` counts them; a warning says so when dropping begins, then
+    one each DROP_WARN_EVERY while it goes on.
+    """
+
+    def __init__(self, kind: str, relays: str):
+        super().__init__()
+        self.kind = kind
+        self.dropped = 0
+        self._relays = relays
+        self._bytes = 0
+        self._told = 0  # how many of `dropped` a warning has said
+        self._next_warning: asyncio.TimerHandle | None = None
+
+    # asyncio.Queue's own hooks, as PriorityQueue overrides them
+
+    def _put(self, item) -> None:
+        weight = _weight(item)
+        if weight > QUEUE_BYTE_LIMIT:
+            self.dropped += 1
+        else:
+            self._queue.append((weight, item))
+            self._bytes += weight
+        while self._bytes > QUEUE_BYTE_LIMIT:
+            self._bytes -= self._queue.popleft()[0]
+            self.dropped += 1
+        if self._next_warning is None:
+            self._warn()
+
+    def _get(self):
+        weight, item = self._queue.popleft()
+        self._bytes -= weight
+        return item
+
+    def _warn(self, again: bool = True) -> None:
+        """Say what was dropped since the last warning, if anything, and then
+        (`again`) look once more in DROP_WARN_EVERY."""
+        new, self._told = self.dropped - self._told, self.dropped
+        self._next_warning = None
+        if new:
+            log.warning("unread %s queue (%s): dropped %d it could not hold (%d in all)",
+                        self.kind, self._relays, new, self.dropped)
+            if again:
+                self._next_warning = asyncio.get_running_loop().call_later(
+                    DROP_WARN_EVERY, self._warn)
+
+    def end(self) -> None:
+        """For a client that stops: say now what no warning has yet."""
+        if self._next_warning is not None:
+            self._next_warning.cancel()
+        self._warn(again=False)
 
 
 class SatoriNostr:
@@ -171,11 +245,16 @@ class SatoriNostr:
         # The created_at of our last event to each (kind, d); see _sign().
         self._slot_stamps: dict[tuple[int, str], int] = {}
 
-        # Event queues for async iteration
-        self._observation_queue: asyncio.Queue[InboundObservation] = asyncio.Queue()
-        self._payment_queue: asyncio.Queue[InboundPayment] = asyncio.Queue()
-        self._subscription_queue: asyncio.Queue[InboundSubscription] = asyncio.Queue()
-        self._access_request_queue: asyncio.Queue[InboundAccessRequest] = asyncio.Queue()
+        # Event queues for async iteration, each bounded (_InboundQueue)
+        relays = ", ".join(config.relay_urls)
+        self._observation_queue: asyncio.Queue[InboundObservation] = (
+            _InboundQueue("observation", relays))
+        self._payment_queue: asyncio.Queue[InboundPayment] = (
+            _InboundQueue("payment", relays))
+        self._subscription_queue: asyncio.Queue[InboundSubscription] = (
+            _InboundQueue("subscription", relays))
+        self._access_request_queue: asyncio.Queue[InboundAccessRequest] = (
+            _InboundQueue("access_request", relays))
 
         # Authors whose public events (observations)
         # this client follows; see set_followed_authors().
@@ -414,6 +493,8 @@ class SatoriNostr:
             except asyncio.CancelledError:
                 pass
             self._listener_task = None
+        for queue in self._queues():
+            queue.end()
 
         # Taken off this object first: from here on it is no one's but the
         # pool's, and a call that arrives meanwhile finds no client.
@@ -1201,8 +1282,16 @@ class SatoriNostr:
             - payments_sent: Number of payments sent
             - payments_received: Number of payments received
             - subscriptions_announced: Number of subscriptions announced
+            - observations_dropped, payments_dropped, subscriptions_dropped,
+              access_requests_dropped: inbound events dropped unread, the
+              queue of their kind not holding them (_InboundQueue)
         """
-        return self._stats.copy()
+        return self._stats | {f"{q.kind}s_dropped": q.dropped
+                              for q in self._queues()}
+
+    def _queues(self) -> tuple[_InboundQueue, ...]:
+        return (self._observation_queue, self._payment_queue,
+                self._subscription_queue, self._access_request_queue)
 
     # ========================================================================
     # INTERNAL - Event Processing
@@ -1298,24 +1387,26 @@ class SatoriNostr:
         self._followed = followed
 
     async def _subscribe_defaults(self) -> None:
-        """Subscribe to Satori events addressed to us, plus (until
-        set_followed_authors() or set_followed_streams() narrows it, and
-        unless config.follow_public is off) all public observations."""
-        # Events addressed to us carry our pubkey in a `p` tag.
-        kinds = [
-            KIND_DATASTREAM_DATA,
-            KIND_SUBSCRIPTION_ANNOUNCE,
-            KIND_PAYMENT,
-            KIND_ACCESS_REQUEST,
-        ]
-        if self.config.direct:
-            kinds.append(KIND_SIGNAL)
-        personal_filter = Filter().kinds(
-            [Kind(k) for k in kinds]).pubkey(self._keys.public_key())
-        # 0.45 takes a ReqTarget rather than a bare Filter, so a subscription can
-        # say WHICH relays it is for. `auto` keeps the previous behaviour: send
-        # it to every connected relay.
-        await self._client.subscribe(ReqTarget.auto([personal_filter]))
+        """Subscribe to Satori events addressed to us (unless
+        config.follow_addressed is off), plus (until set_followed_authors() or
+        set_followed_streams() narrows it, and unless config.follow_public is
+        off) all public observations."""
+        if self.config.follow_addressed:
+            # Events addressed to us carry our pubkey in a `p` tag.
+            kinds = [
+                KIND_DATASTREAM_DATA,
+                KIND_SUBSCRIPTION_ANNOUNCE,
+                KIND_PAYMENT,
+                KIND_ACCESS_REQUEST,
+            ]
+            if self.config.direct:
+                kinds.append(KIND_SIGNAL)
+            personal_filter = Filter().kinds(
+                [Kind(k) for k in kinds]).pubkey(self._keys.public_key())
+            # 0.45 takes a ReqTarget rather than a bare Filter, so a subscription can
+            # say WHICH relays it is for. `auto` keeps the previous behaviour: send
+            # it to every connected relay.
+            await self._client.subscribe(ReqTarget.auto([personal_filter]))
         # Public events (free observations) have no
         # `p` tag. Default: all of them, as before. Callers that know whom
         # they follow should narrow this with set_followed_authors() so the

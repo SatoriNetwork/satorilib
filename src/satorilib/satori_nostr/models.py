@@ -276,6 +276,11 @@ class SatoriNostrConfig:
     # follow. True (the default) follows every public observation on the
     # relay from the first moment, which a caller then narrows.
     follow_public: bool = True
+    # False: start() does not ask the relays for the events addressed to our
+    # key (subscriptions, payments, access requests, paid observations, and
+    # direct's setups), so none arrives. For a caller that reads none of them;
+    # with follow_public off too, start() asks the relays for nothing.
+    follow_addressed: bool = True
     # True: this client takes direct links (WebRTC between neurons, the
     # neuron's direct.py). Its announcements carry DIRECT_TAG, and kind
     # KIND_SIGNAL addressed to it, the setup of a link, is asked of the

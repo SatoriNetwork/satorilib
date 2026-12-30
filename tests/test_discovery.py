@@ -398,6 +398,30 @@ class TestFollowedStreams:
         assert [o.stream_name for o in after] == ["gold"]
 
     @pytest.mark.asyncio
+    async def test_what_start_asks_the_relay_for(self, capped_relay):
+        async def asked(**config):
+            keys = Keys.generate()
+            client = SatoriNostr(SatoriNostrConfig(
+                keys=keys.secret_key().to_hex(), relay_urls=[capped_relay.url], **config))
+            before = capped_relay.req_count
+            await client.start()
+            try:
+                await asyncio.sleep(0.3)
+                filters = [f for subs in capped_relay._live_subs.values()
+                           for fs in subs.values() for f in fs]
+                return keys.public_key().to_hex(), capped_relay.req_count - before, filters
+            finally:
+                await client.stop()
+                await asyncio.sleep(0.1)
+
+        assert (await asked(follow_public=False, follow_addressed=False))[1:] == (0, [])
+        assert (await asked(follow_public=False, follow_addressed=False, direct=True))[1:] == (0, [])
+        us, reqs, filters = await asked()
+        assert reqs == 2
+        assert sorted(filters, key=lambda f: "#p" in f) == [
+            {"kinds": [34601]}, {"kinds": [34601, 34602, 34603, 34609], "#p": [us]}]
+
+    @pytest.mark.asyncio
     async def test_more_authors_than_one_request_holds_follows_them_whole(self, capped_relay):
         authors = [Keys.generate() for _ in range(201)]
         client = await started_client(capped_relay.url, capped_relay)
