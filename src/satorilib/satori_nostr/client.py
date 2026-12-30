@@ -6,8 +6,11 @@ Provides APIs for:
 """
 import asyncio
 import logging
+import os
+import threading
 import time
 import json
+import weakref
 from typing import Optional, AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -72,8 +75,7 @@ FILTER_CHUNK_SIZE = 200
 # for nothing. Requests of many names are kept well below it.
 REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
-# An _InboundQueue's: weighed bytes (_weight) and seconds.
-QUEUE_BYTE_LIMIT = 8 * 1024 * 1024
+# Seconds between two warnings of an _InboundQueue that goes on dropping.
 DROP_WARN_EVERY = 600
 
 # The nostr-sdk Clients no SatoriNostr is using. A Client that is let go of is
@@ -105,27 +107,59 @@ def _is_tombstone(event: Event) -> bool:
     return any(t.to_vec()[:2] == ["status", "deleted"] for t in event.tags())
 
 
+def _queue_budget() -> int:
+    """What the unread inbound events of the whole process may weigh (_weight):
+    1/32 of the memory it may use, 32 MiB at least. That memory is the least
+    of the machine's and its container's limit."""
+    found = []
+    try:
+        found.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, ValueError, OSError):  # not Linux or macOS
+        pass
+    for path in ("/sys/fs/cgroup/memory.max",  # cgroup v2
+                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):  # v1
+        try:
+            with open(path) as f:
+                found.append(int(f.read()))
+        except (OSError, ValueError):  # no such file, or no limit ("max")
+            pass
+    return max(32 * 1024 * 1024, min(found, default=0) // 32)
+
+
+QUEUE_BYTE_BUDGET = _queue_budget()
+
+
 def _weight(item) -> int:
     """No less than what `item` holds in memory, read off its repr: 4 bytes a
     character (Python's widest), 96 for each of , : [ since each can be one
     more object, and 256 for each { since a dict is the largest of them.
-    One nested too deep for repr() weighs more than a queue holds."""
+    One nested too deep for repr() weighs more than the whole budget."""
     try:
         text = repr(item)
     except RecursionError:
-        return QUEUE_BYTE_LIMIT + 1
+        return QUEUE_BYTE_BUDGET + 1
     return (1024 + 4 * len(text) + 96 * sum(map(text.count, ",:["))
             + 256 * text.count("{"))
 
 
-class _InboundQueue(asyncio.Queue):
-    """Inbound events of one kind, QUEUE_BYTE_LIMIT of them unread at most.
+# Every queue of every client in this process: QUEUE_BYTE_BUDGET is theirs
+# together. A neuron's clients can run on more than one thread, each with its
+# own loop (start.py's publishNowSync and its like), and one queue's put drops
+# from another's events, so _unread_lock is held to change any queue's.
+_unread: "weakref.WeakSet[_InboundQueue]" = weakref.WeakSet()
+_unread_lock = threading.Lock()
 
-    Past that the oldest are dropped, whoever sent them, until the rest fit,
-    so a reader that far behind can lose events nothing later replaces. One
-    that alone is more (or too deep to weigh) is not kept, so put() never
-    waits. `dropped` counts them; a warning says so when dropping begins, then
-    one each DROP_WARN_EVERY while it goes on.
+
+class _InboundQueue(asyncio.Queue):
+    """Inbound events of one kind, unread.
+
+    All of these in the process weigh QUEUE_BYTE_BUDGET at most together. Past
+    that the queue holding the most gives up its oldest, whoever sent them,
+    until the rest fit, so a reader that far behind can lose events nothing
+    later replaces, while a queue holding little loses none. One that alone
+    is more (or too deep to weigh) is not kept, so put() never waits.
+    `dropped` counts what this queue lost; a warning says so when dropping
+    begins, then one each DROP_WARN_EVERY while it goes on.
     """
 
     def __init__(self, kind: str, relays: str):
@@ -136,25 +170,50 @@ class _InboundQueue(asyncio.Queue):
         self._bytes = 0
         self._told = 0  # how many of `dropped` a warning has said
         self._next_warning: asyncio.TimerHandle | None = None
+        self._warning_loop: asyncio.AbstractEventLoop | None = None
+        with _unread_lock:
+            _unread.add(self)
 
     # asyncio.Queue's own hooks, as PriorityQueue overrides them
 
     def _put(self, item) -> None:
         weight = _weight(item)
-        if weight > QUEUE_BYTE_LIMIT:
-            self.dropped += 1
-        else:
-            self._queue.append((weight, item))
-            self._bytes += weight
-        while self._bytes > QUEUE_BYTE_LIMIT:
-            self._bytes -= self._queue.popleft()[0]
-            self.dropped += 1
-        if self._next_warning is None:
-            self._warn()
+        lost = set()
+        with _unread_lock:
+            if weight > QUEUE_BYTE_BUDGET:
+                self.dropped += 1
+                lost.add(self)
+            else:
+                self._queue.append((weight, item))
+                self._bytes += weight
+                queues = list(_unread)
+                over = sum(q._bytes for q in queues) - QUEUE_BYTE_BUDGET
+                while over > 0:
+                    most = max(queues, key=lambda q: q._bytes)
+                    gone = most._queue.popleft()[0]
+                    most._bytes -= gone
+                    most.dropped += 1
+                    over -= gone
+                    lost.add(most)
+        for queue in lost:
+            # A warning is due on the loop it was set on, which may be that
+            # of a thread that has since ended.
+            if queue._next_warning is None or queue._warning_loop.is_closed():
+                queue._warn()
+
+    async def get(self):
+        while True:
+            try:
+                return await super().get()
+            except asyncio.QueueEmpty:
+                pass  # another thread's put took the last one just now
 
     def _get(self):
-        weight, item = self._queue.popleft()
-        self._bytes -= weight
+        with _unread_lock:
+            if not self._queue:
+                raise asyncio.QueueEmpty
+            weight, item = self._queue.popleft()
+            self._bytes -= weight
         return item
 
     def _warn(self, again: bool = True) -> None:
@@ -166,7 +225,8 @@ class _InboundQueue(asyncio.Queue):
             log.warning("unread %s queue (%s): dropped %d it could not hold (%d in all)",
                         self.kind, self._relays, new, self.dropped)
             if again:
-                self._next_warning = asyncio.get_running_loop().call_later(
+                self._warning_loop = asyncio.get_running_loop()
+                self._next_warning = self._warning_loop.call_later(
                     DROP_WARN_EVERY, self._warn)
 
     def end(self) -> None:
@@ -245,7 +305,7 @@ class SatoriNostr:
         # The created_at of our last event to each (kind, d); see _sign().
         self._slot_stamps: dict[tuple[int, str], int] = {}
 
-        # Event queues for async iteration, each bounded (_InboundQueue)
+        # Event queues for async iteration, bounded together (_InboundQueue)
         relays = ", ".join(config.relay_urls)
         self._observation_queue: asyncio.Queue[InboundObservation] = (
             _InboundQueue("observation", relays))
@@ -1284,7 +1344,7 @@ class SatoriNostr:
             - subscriptions_announced: Number of subscriptions announced
             - observations_dropped, payments_dropped, subscriptions_dropped,
               access_requests_dropped: inbound events dropped unread, the
-              queue of their kind not holding them (_InboundQueue)
+              process having no room for them (_InboundQueue)
         """
         return self._stats | {f"{q.kind}s_dropped": q.dropped
                               for q in self._queues()}
