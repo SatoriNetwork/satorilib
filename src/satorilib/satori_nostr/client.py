@@ -18,6 +18,7 @@ from datetime import timedelta
 from nostr_sdk import (
     Keys,
     Client,
+    ClientBuilder,
     Filter,
     Kind,
     EventBuilder,
@@ -26,6 +27,7 @@ from nostr_sdk import (
     Event,
     SecretKey,
     Timestamp,
+    RelayLimits,
     RelayStatus,
     RelayUrl,
     ReqTarget,
@@ -77,6 +79,21 @@ REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
 # Seconds between two warnings of an _InboundQueue that goes on dropping.
 DROP_WARN_EVERY = 600
+# What a nostr-sdk Client takes in (_new_client), before our code reads any of
+# it. An event over EVENT_BYTE_LIMIT, or a relay's message over
+# MESSAGE_BYTE_LIMIT (the event and 1 KiB for its envelope), is dropped unsaid:
+# a history piece of 750 rows, the largest we build of numbers, is under 20 KiB
+# at its worst. So is one over EVENT_TAG_LIMIT tags: ours carry 7 at most, an
+# announcement one more for each topic. Of what our listener has not read yet
+# the library keeps the newest of its notification slots, an event taking two:
+# a relay's client 1024 events, where on connecting a relay may send 700 at
+# once, a direct link's 512, where a link may send 500. What a fetch brings
+# passes through the same slots.
+EVENT_BYTE_LIMIT = 24 * 1024
+MESSAGE_BYTE_LIMIT = 25 * 1024
+EVENT_TAG_LIMIT = 64
+NOTIFICATION_SLOTS = 2048
+LINK_NOTIFICATION_SLOTS = 1024
 
 # The nostr-sdk Clients no SatoriNostr is using. A Client that is let go of is
 # sometimes never freed by its Rust side (~6.17 MB left behind each time; it
@@ -87,10 +104,27 @@ DROP_WARN_EVERY = 600
 # Since 0.45 a Client takes no signer, so any SatoriNostr can take any idle
 # one. No cap: the pool is as big as the most SatoriNostr ever running at once
 # (a Client is in it only while no SatoriNostr has it), which the neuron
-# bounds: its relays plus 8 out links.
+# bounds: its relays plus 8 out links. A direct link's Clients are built with
+# fewer notification slots, so they wait in a pool of their own.
 _idle_clients: list[Client] = []
+_idle_link_clients: list[Client] = []
 
 log = logging.getLogger(__name__)
+
+
+def _new_client(slots: int) -> Client:
+    """A nostr-sdk Client with that many notification slots: the one place one
+    is built."""
+    limits = (RelayLimits()
+              .message_max_size(MESSAGE_BYTE_LIMIT)
+              .event_max_size(EVENT_BYTE_LIMIT)
+              .event_max_num_tags(EVENT_TAG_LIMIT)
+              # the library has its own for a contact list: 10,000
+              .event_max_num_tags_per_kind(Kind(3), EVENT_TAG_LIMIT))
+    return (ClientBuilder()
+            .relay_limits(limits)
+            .notification_channel_size(slots)
+            .build())
 
 
 def _d_tag(event: Event) -> str:
@@ -368,6 +402,14 @@ class SatoriNostr:
                     Timestamp.from_secs(stamp)).finalize_unsigned(author)
         return self._keys.sign_event(unsigned)
 
+    async def _fetch(self, filters: list[Filter], asked: int) -> list[Event]:
+        """The events our relays hold for these filters, `asked` of them from
+        each relay at most. Sent more than that, the fetch ends there and
+        raises, so what is taken in is never more than was asked for."""
+        return await self._client.fetch_events(
+            ReqTarget.auto(filters), timedelta(seconds=10),
+            max_events=asked * len(self.config.relay_urls))
+
     async def _send_builder(self, builder: EventBuilder) -> Event:
         """Sign an EventBuilder with our keys and publish it.
 
@@ -485,14 +527,16 @@ class SatoriNostr:
         if self._running:
             raise RuntimeError("Client is already running")
 
-        # nostr-sdk 0.45 took the signer off the client: `Client()` has no
-        # arguments, `NostrSigner` became a protocol rather than a factory, and
+        # nostr-sdk 0.45 took the signer off the client: a Client is built
+        # with no keys, `NostrSigner` became a protocol rather than a factory, and
         # `send_event_builder` is gone. Events are now built, signed with the
         # keys, and sent already-signed: see `_send_builder`.
         #
         # An idle Client of an earlier SatoriNostr is taken in preference to a
         # new one (see _idle_clients); popped, so no other SatoriNostr has it.
-        self._client = _idle_clients.pop() if _idle_clients else Client()
+        pool = self._pool()
+        self._client = pool.pop() if pool else _new_client(
+            LINK_NOTIFICATION_SLOTS if self.config.link else NOTIFICATION_SLOTS)
         try:
             # Add relays
             for relay_url in self.config.relay_urls:
@@ -538,6 +582,10 @@ class SatoriNostr:
         finally:
             self._running = False
 
+    def _pool(self) -> list:
+        """The idle Clients of this client's sort."""
+        return _idle_link_clients if self.config.link else _idle_clients
+
     async def _end(self) -> None:
         """End what start() began: the link setups in flight and the listener
         task, then the Client, which goes back to the pool (_idle_clients)
@@ -574,7 +622,7 @@ class SatoriNostr:
             log.warning("a nostr-sdk Client could not be cleaned; not reused",
                         exc_info=True)
             raise
-        _idle_clients.append(client)
+        self._pool().append(client)
 
     # ========================================================================
     # PROVIDER APIs
@@ -811,6 +859,7 @@ class SatoriNostr:
 
         Raises:
             RuntimeError: If client not running
+            NostrSdkError: If a relay sends more than a page was asked for
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
@@ -829,8 +878,7 @@ class SatoriNostr:
             if until is not None:
                 filter_builder = filter_builder.until(Timestamp.from_secs(until))
 
-            events = await self._client.fetch_events(
-                ReqTarget.auto([filter_builder]), timedelta(seconds=10))
+            events = await self._fetch([filter_builder], DISCOVERY_PAGE_SIZE)
             new = [e for e in events if e.id().to_hex() not in seen_ids]
             if not new:
                 # A page of only repeats means the boundary second is full;
@@ -914,6 +962,7 @@ class SatoriNostr:
         # One request holds filters up to FILTER_CHUNK_SIZE of them and
         # REQUEST_BYTE_LIMIT of text, whichever comes first.
         requests: list[list[Filter]] = [[]]
+        asked = [0]  # of each request, the events its filters ask for
         size = 0
         for author, names in by_author.items():
             pubkey = PublicKey.parse(author)
@@ -924,6 +973,7 @@ class SatoriNostr:
                         len(requests[-1]) >= FILTER_CHUNK_SIZE
                         or size + cost > REQUEST_BYTE_LIMIT):
                     requests.append([])
+                    asked.append(0)
                     size = 0
                 requests[-1].append(
                     Filter()
@@ -931,14 +981,14 @@ class SatoriNostr:
                     .authors([pubkey])
                     .identifiers(chunk)
                     .limit(len(chunk)))
+                asked[-1] += len(chunk)
                 size += cost
         wanted = set(pairs)
         latest: dict[tuple[str, str], Event] = {}
-        for filters in requests:
+        for filters, most in zip(requests, asked):
             if not filters:
                 continue
-            events = await self._client.fetch_events(
-                ReqTarget.auto(filters), timedelta(seconds=10))
+            events = await self._fetch(filters, most)
             for event in events:
                 key = (event.author().to_hex(), _d_tag(event))
                 if key not in wanted:

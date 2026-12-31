@@ -288,6 +288,10 @@ class SatoriNostrConfig:
     # default: the tag promises a link, so only a caller that has a handler
     # says it.
     direct: bool = False
+    # True: the client of a direct link, which reads one publisher's events
+    # through it: its library holds half as many of them unread (client.py's
+    # LINK_NOTIFICATION_SLOTS).
+    link: bool = False
 
 
 def announcedAliasPubkey(metadata: dict[str, Any] | None) -> str | None:

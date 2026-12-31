@@ -1,0 +1,253 @@
+"""What a client's nostr-sdk Client takes in before our code reads it (client._new_client and _fetch), over a real
+socket: a relay of the test's own, which sends what it is told to, more than it was asked for included."""
+import asyncio
+import contextlib
+import json
+import time
+
+import pytest
+from nostr_sdk import DatabaseEventStatus, EventBuilder, EventId, Keys, Kind, NostrSdkError, PublicKey, Tag
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+from satorilib.satori_nostr import DatastreamMetadata, SatoriNostr, SatoriNostrConfig
+from satorilib.satori_nostr import client as client_module
+
+KiB = 1024
+
+
+@pytest.fixture(autouse=True)
+def clients_of_its_own(monkeypatch):
+    """Each test builds its Clients, so what it sees is what one is built with."""
+    pool, links = [], []
+    monkeypatch.setattr(client_module, "_idle_clients", pool)
+    monkeypatch.setattr(client_module, "_idle_link_clients", links)
+    yield
+    KEPT.extend(pool + links)  # a nostr-sdk Client is never let go of (client._idle_clients)
+
+
+KEPT: list = []
+
+
+@contextlib.asynccontextmanager
+async def scripted_relay(answer):
+    """A relay on loopback: to each REQ it sends answer(filters), events as JSON (each as it is, the spaces before it
+    included), then EOSE. `all_sent` is set once the client has answered a ping sent behind them, so it has taken them
+    off the socket."""
+    all_sent = asyncio.Event()
+
+    async def handler(ws):
+        pings = set()
+
+        async def ponged(pong):
+            await pong
+            all_sent.set()
+        with contextlib.suppress(ConnectionClosed):
+            async for text in ws:
+                m = json.loads(text)
+                if m[0] == "REQ":
+                    events = answer(m[2:])
+                    for event in events:
+                        await ws.send('["EVENT",%s,%s]' % (json.dumps(m[1]), event))
+                    await ws.send(json.dumps(["EOSE", m[1]]))
+                    if events:
+                        pings.add(asyncio.ensure_future(ponged(await ws.ping())))
+    async with serve(handler, "127.0.0.1", 0, max_size=None, compression=None) as server:
+        url = "ws://127.0.0.1:%d" % server.sockets[0].getsockname()[1]
+        yield url, all_sent
+
+
+def made(*urls: str, link: bool = False) -> SatoriNostr:
+    return SatoriNostr(SatoriNostrConfig(keys=Keys.generate().secret_key().to_hex(), relay_urls=list(urls),
+                                         follow_public=False, link=link))
+
+
+def to_us(client: SatoriNostr, i: int, size: int = 0, tagged: int = 2, kind: int = 34602) -> str:
+    """An event addressed to `client`, of exactly `size` bytes of JSON where one is given, with `tagged` tags."""
+    tags = [Tag.parse(["p", client.pubkey()]), Tag.parse(["d", str(i)])]
+    tags += [Tag.parse(["t", str(n)]) for n in range(tagged - len(tags))]
+    keys = Keys.generate()
+
+    def event(content: str) -> str:
+        return EventBuilder(Kind(kind), content).tags(tags).finalize(keys).as_json()
+    if not size:
+        return event("x")
+    return event("x" * (size - len(event(""))))
+
+
+async def until(said, seconds: float = 30) -> None:
+    end = time.monotonic() + seconds
+    while not await said():
+        assert time.monotonic() < end, "not within %s s" % seconds
+        await asyncio.sleep(0.02)
+
+
+async def read_of(events: list, *, nobody_reading_until_all_are_in: bool = False,
+                  link: bool = False) -> tuple[list, list]:
+    """A client's read of `events`, sent it by a relay: the ids it handled, and the ids sent."""
+    handled: list = []
+    go = asyncio.Event()
+    async with scripted_relay(lambda filters: list(sent) if any("#p" in f for f in filters) else []) as (url, in_):
+        client = made(url, link=link)
+        sent = [make(client) for make in events]
+        ids = [json.loads(e)["id"] for e in sent]
+
+        async def handle(event):
+            handled.append(event.id().to_hex())
+        client._handle_event = handle
+        listen = client._event_listener
+
+        async def held(notifications):
+            await go.wait()
+            await listen(notifications)
+        if nobody_reading_until_all_are_in:
+            client._event_listener = held
+        await client.start()
+        try:
+            await asyncio.wait_for(in_.wait(), 30)
+            if nobody_reading_until_all_are_in:
+                # the library has read them; wait till it has filed the last too
+                async def filed():
+                    status = await client._client.database().check_id(EventId.parse(ids[-1]))
+                    return status == DatabaseEventStatus.SAVED
+                await until(filed)
+                await asyncio.sleep(0.3)
+                go.set()
+            count, since = -1, time.monotonic()
+
+            async def quiet():
+                nonlocal count, since
+                if len(handled) != count:
+                    count, since = len(handled), time.monotonic()
+                return handled and handled[-1] == ids[-1] and time.monotonic() - since > 0.5
+            await until(quiet)
+        finally:
+            await client.stop()
+    return handled, ids
+
+
+class TestAnEvent:
+
+    @pytest.mark.asyncio
+    async def test_one_of_24_kib_comes_whole_and_one_a_byte_over_does_not(self):
+        sizes = (24 * KiB, 24 * KiB + 1, 400)
+
+        handled, ids = await read_of([lambda c, i=i, n=n: to_us(c, i, n) for i, n in enumerate(sizes)])
+
+        assert handled == [ids[0], ids[2]], "the one over is dropped, and what follows still comes"
+
+    @pytest.mark.asyncio
+    async def test_a_message_over_25_kib_is_dropped_however_small_its_event(self):
+        handled, ids = await read_of([lambda c: " " * (25 * KiB) + to_us(c, 0),
+                                      lambda c: " " * (23 * KiB) + to_us(c, 1)])
+
+        assert handled == [ids[1]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", [34602, 3], ids=["ours", "a contact list, which the library gives 10,000"])
+    async def test_one_of_64_tags_comes_and_one_of_65_does_not(self, kind):
+        handled, ids = await read_of(
+            [lambda c, i=i, n=n: to_us(c, i, tagged=n, kind=kind) for i, n in enumerate((64, 65, 2))])
+
+        assert handled == [ids[0], ids[2]]
+
+
+class TestUnreadInTheLibrary:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("burst, link", [(700, False), (500, True)],
+                             ids=["a relay's: 500 and 200", "a direct link's"])
+    async def test_an_honest_connect_burst_comes_whole_with_nobody_reading(self, burst, link):
+        handled, ids = await read_of([lambda c, i=i: to_us(c, i) for i in range(burst)],
+                                     nobody_reading_until_all_are_in=True, link=link)
+
+        assert handled == ids
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("most, link", [(1024, False), (512, True)], ids=["a relay's", "a direct link's"])
+    async def test_past_what_its_slots_hold_the_oldest_are_dropped(self, most, link):
+        handled, ids = await read_of([lambda c, i=i: to_us(c, i) for i in range(most + 400)],
+                                     nobody_reading_until_all_are_in=True, link=link)
+
+        assert most - 4 <= len(handled) <= most  # the end of the stored ones takes a slot too
+        assert handled == ids[-len(handled):]
+
+    @pytest.mark.asyncio
+    async def test_neither_sort_takes_the_others_idle_client(self):
+        async with scripted_relay(lambda filters: []) as (url, _):
+            async def client_of(link: bool):
+                client = made(url, link=link)
+                await client.start()
+                used = client._client
+                await client.stop()
+                return used
+            of_a_link = await client_of(True)
+            of_a_relay = await client_of(False)
+
+            assert of_a_relay is not of_a_link
+            assert await client_of(True) is of_a_link
+            assert await client_of(False) is of_a_relay
+
+
+def announcement(keys: Keys, name: str, at: int = 0) -> str:
+    """A stream's announcement; `at` seconds after the first of them."""
+    metadata = DatastreamMetadata(
+        stream_name=name, nostr_pubkey=keys.public_key().to_hex(), name=name, description="", encrypted=False,
+        price_per_obs=0, created_at=1_700_000_000 + at, cadence_seconds=60, tags=[], metadata=None)
+    unsigned = EventBuilder(Kind(34600), metadata.to_json()).tags([Tag.parse(["d", name])])
+    return unsigned.finalize(keys).as_json()
+
+
+class TestAFetch:
+    """A relay that sends more than a fetch asked of it: the fetch fails rather than take it."""
+
+    @pytest.mark.asyncio
+    async def test_a_page_of_discovery_takes_500_events_at_most(self):
+        keys = Keys.generate()
+        over = [announcement(keys, f"s{i}") for i in range(501)]
+        async with scripted_relay(lambda filters: over if filters[0]["kinds"] == [34600] else []) as (url, _):
+            client = made(url)
+            await client.start()
+            try:
+                with pytest.raises(NostrSdkError, match="too many"):
+                    await client.discover_datastreams(limit=None)
+            finally:
+                await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_takes_what_its_names_ask_for_at_most(self):
+        """Two publishers, three names: a relay that sends a fourth event."""
+        a, b = Keys.generate(), Keys.generate()
+        wanted = [(a.public_key().to_hex(), "one"), (a.public_key().to_hex(), "two"),
+                  (b.public_key().to_hex(), "three")]
+        stored = [announcement(a, "one"), announcement(a, "two"), announcement(b, "three")]
+        extra: list = []
+        async with scripted_relay(
+                lambda filters: stored + extra if filters[0]["kinds"] == [34600] else []) as (url, _):
+            client = made(url)
+            await client.start()
+            try:
+                assert set(await client.find_datastreams(wanted)) == set(wanted)
+                extra.append(announcement(a, "one", at=1))
+
+                with pytest.raises(NostrSdkError, match="too many"):
+                    await client.find_datastreams(wanted)
+            finally:
+                await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_each_of_two_relays_may_send_all_that_was_asked(self):
+        keys = Keys.generate()
+        me = keys.public_key().to_hex()
+        older = [announcement(keys, name) for name in ("one", "two")]
+        newer = [announcement(keys, name, at=1) for name in ("one", "two")]
+        async with scripted_relay(lambda f: older if f[0]["kinds"] == [34600] else []) as (first, _):
+            async with scripted_relay(lambda f: newer if f[0]["kinds"] == [34600] else []) as (second, _):
+                client = made(first, second)
+                await client.start()
+                try:
+                    found = await client.find_datastreams([(me, "one"), (me, "two")])
+                finally:
+                    await client.stop()
+
+        assert set(found) == {(me, "one"), (me, "two")}
