@@ -86,9 +86,10 @@ DROP_WARN_EVERY = 600
 # at its worst. So is one over EVENT_TAG_LIMIT tags: ours carry 7 at most, an
 # announcement one more for each topic. Of what our listener has not read yet
 # the library keeps the newest of its notification slots, an event taking two:
-# a relay's client 2048 events, where on connecting a relay may send 1,000 at
-# once, a direct link's 512, where a link may send 500. What a fetch brings
-# passes through the same slots.
+# a relay's client 2048 events, a direct link's 512. A connect burst can be
+# more: a relay caps what it sends for each filter (strfry: 500), and one
+# request holds several. Past those numbers, a burst the listener has not read
+# loses its oldest, unsaid. What a fetch brings passes through the same slots.
 EVENT_BYTE_LIMIT = 24 * 1024
 MESSAGE_BYTE_LIMIT = 25 * 1024
 EVENT_TAG_LIMIT = 64
