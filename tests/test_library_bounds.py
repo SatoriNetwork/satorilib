@@ -236,6 +236,29 @@ class TestWhatWasAskedFor:
         finally:
             await client.stop()
 
+    @pytest.mark.asyncio
+    async def test_follows_asked_at_once_leave_the_relay_one(self, relay):
+        """A neuron's refreshes of what it follows run side by side."""
+        author = Keys.generate()
+        pubkey = author.public_key().to_hex()
+        client = made(relay.url)
+        value = DatastreamObservation(stream_name="last", timestamp=1, value="v", seq_num=1).to_json()
+        await client.start()
+        try:
+            await client.set_followed_streams([(pubkey, "first")])
+            for n in range(3):
+                await asyncio.gather(client.set_followed_streams([(pubkey, f"old{n}")]),
+                                     client.set_followed_streams([(pubkey, f"new{n}")]))
+            stored = EventBuilder(Kind(34601), value).tags([Tag.parse(["d", "last"])]).finalize(author)
+            relay.events.append(json.loads(stored.as_json()))
+            await client.set_followed_streams([(pubkey, "last")])
+            await asyncio.wait_for(client._observation_queue.get(), 10)  # the relay has taken all we sent before
+
+            asked = [f[0].get("#d") for subs in relay._live_subs.values() for f in subs.values() if "#p" not in f[0]]
+            assert asked == [["last"]]
+        finally:
+            await client.stop()
+
 
 class TestUnreadInTheLibrary:
 

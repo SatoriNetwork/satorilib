@@ -474,6 +474,8 @@ class SatoriNostr:
         # and the id of the request that asks for them, the how many-th (_follow)
         self._follow_id = FOLLOW_SUBSCRIPTION_ID
         self._follows = 0
+        # one replacement of it at a time (_follow)
+        self._follow_lock = asyncio.Lock()
 
         # A direct link's two ends (config.direct; see set_direct_hooks()):
         # where a setup message goes, and who is told of each public event
@@ -1624,23 +1626,28 @@ class SatoriNostr:
 
     async def _follow(self, followed, filters: list) -> None:
         """Replace the public subscription, unless it already is `followed`
-        (a new request makes the relay send every stored value again)."""
-        if followed == self._followed:
-            return
-        self._followed = None  # if the request below fails, the next call tries again
-        try:
-            await self._client.unsubscribe(self._follow_id)
-        except Exception:
-            pass  # nothing to close yet
-        if filters:
-            # Named anew each time: a relay may answer our CLOSE with CLOSED,
-            # which would end the new request too were the two named alike,
-            # and every value of it would then be refused (_new_client).
-            self._follows += 1
-            self._follow_id = f"{FOLLOW_SUBSCRIPTION_ID}-{self._follows}"
-            await self._client.subscribe(
-                ReqTarget.auto(filters), id=self._follow_id)
-        self._followed = followed
+        (a new request makes the relay send every stored value again).
+
+        Calls made at once take their turns, in order: each closes the request
+        the one before it made, and the last one's stands."""
+        async with self._follow_lock:
+            if followed == self._followed:
+                return
+            self._followed = None  # if the request below fails, the next call tries again
+            try:
+                await self._client.unsubscribe(self._follow_id)
+            except Exception:
+                pass  # nothing to close yet
+            if filters:
+                # Named anew each time: a relay may answer our CLOSE with
+                # CLOSED, which would end the new request too were the two
+                # named alike, and every value of it would then be refused
+                # (_new_client).
+                self._follows += 1
+                self._follow_id = f"{FOLLOW_SUBSCRIPTION_ID}-{self._follows}"
+                await self._client.subscribe(
+                    ReqTarget.auto(filters), id=self._follow_id)
+            self._followed = followed
 
     async def _subscribe_defaults(self) -> None:
         """Subscribe to Satori events addressed to us (unless
