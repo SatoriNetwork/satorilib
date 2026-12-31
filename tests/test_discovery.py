@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from nostr_sdk import EventBuilder, Keys, Kind, Tag, Timestamp
 
+from satorilib import satori_nostr
 from satorilib.satori_nostr import (
     DiscoveryCut,
     SatoriNostr,
@@ -290,6 +291,70 @@ class TestDiscoveryBudget:
             await self.discovers(capped_relay)
         # 16,000 bytes and more each, of the 2 MiB
         assert 60 < len(cut.value.datastreams) < 132
+
+    @pytest.mark.asyncio
+    async def test_a_forged_listing_is_held_too(
+            self, capped_relay, monkeypatch):
+        """Another's metadata under its own name is not listed, and is
+        remembered."""
+        self.budget_of(monkeypatch, 600)
+        keys, other = Keys.generate(), Keys.generate()
+        now = int(time.time())
+        for i in range(700):
+            meta = announcement(other, f"s{i}", now - i)["content"]
+            capped_relay.events.append(signed_event(
+                keys, KIND_DATASTREAM_ANNOUNCE, meta,
+                [["d", f"s{i}"]], now - i))
+
+        with pytest.raises(DiscoveryCut) as cut:
+            await self.discovers(capped_relay)
+
+        assert cut.value.datastreams == []
+
+    @pytest.mark.asyncio
+    async def test_the_name_an_announcement_is_filed_under_is_weighed(
+            self, capped_relay, monkeypatch):
+        """It is remembered, however little the content says."""
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", 2 << 20)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(200):
+            capped_relay.events.append(signed_event(
+                keys, KIND_DATASTREAM_ANNOUNCE, "",
+                [["d", f"{i}-" + "x" * 4000], ["status", "deleted"]], now - i))
+
+        with pytest.raises(DiscoveryCut):
+            await self.discovers(capped_relay)
+
+    @pytest.mark.asyncio
+    async def test_each_discovery_has_the_whole_budget(
+            self, capped_relay, monkeypatch):
+        self.budget_of(monkeypatch, 600)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(400):
+            capped_relay.events.append(announcement(keys, f"s{i}", now - i))
+
+        client = await started_client(capped_relay.url, capped_relay)
+        try:
+            first = await client.discover_datastreams(limit=None)
+            second = await client.discover_datastreams(limit=None)
+        finally:
+            await client.stop()
+
+        assert (len(first), len(second)) == (400, 400)
+
+    def test_the_cut_says_where_how_far_and_at_what_budget(self):
+        """It is what a log shows of a cut."""
+        cut = DiscoveryCut("wss://a.example, wss://b.example", [1, 2, 3])
+        budget = client_module.DISCOVERY_BYTE_BUDGET >> 20
+        for said in ("wss://a.example, wss://b.example", " 3 streams",
+                     f" {budget} MiB"):
+            assert said in str(cut)
+
+    def test_the_package_gives_it(self):
+        assert "DiscoveryCut" in satori_nostr.__all__
+        assert satori_nostr.DiscoveryCut is client_module.DiscoveryCut
 
 
 class TestBatchedLookups:
