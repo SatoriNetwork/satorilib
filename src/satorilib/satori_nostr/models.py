@@ -289,7 +289,7 @@ class SatoriNostrConfig:
     # says it.
     direct: bool = False
     # True: the client of a direct link, which reads one publisher's events
-    # through it: its library holds half as many of them unread (client.py's
+    # through it: its library holds a quarter as many of them unread (client.py's
     # LINK_NOTIFICATION_SLOTS).
     link: bool = False
 

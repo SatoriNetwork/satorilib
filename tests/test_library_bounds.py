@@ -155,8 +155,8 @@ class TestAnEvent:
 class TestUnreadInTheLibrary:
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("burst, link", [(700, False), (500, True)],
-                             ids=["a relay's: 500 and 200", "a direct link's"])
+    @pytest.mark.parametrize("burst, link", [(1000, False), (500, True)],
+                             ids=["a relay's: 500 for each of two filters", "a direct link's"])
     async def test_an_honest_connect_burst_comes_whole_with_nobody_reading(self, burst, link):
         handled, ids = await read_of([lambda c, i=i: to_us(c, i) for i in range(burst)],
                                      nobody_reading_until_all_are_in=True, link=link)
@@ -164,7 +164,7 @@ class TestUnreadInTheLibrary:
         assert handled == ids
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("most, link", [(1024, False), (512, True)], ids=["a relay's", "a direct link's"])
+    @pytest.mark.parametrize("most, link", [(2048, False), (512, True)], ids=["a relay's", "a direct link's"])
     async def test_past_what_its_slots_hold_the_oldest_are_dropped(self, most, link):
         handled, ids = await read_of([lambda c, i=i: to_us(c, i) for i in range(most + 400)],
                                      nobody_reading_until_all_are_in=True, link=link)
