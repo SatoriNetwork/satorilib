@@ -10,7 +10,7 @@ from nostr_sdk import DatabaseEventStatus, EventBuilder, EventId, Keys, Kind, No
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from satorilib.satori_nostr import DatastreamMetadata, SatoriNostr, SatoriNostrConfig
+from satorilib.satori_nostr import DatastreamMetadata, DatastreamObservation, SatoriNostr, SatoriNostrConfig
 from satorilib.satori_nostr import client as client_module
 
 KiB = 1024
@@ -251,3 +251,59 @@ class TestAFetch:
                     await client.stop()
 
         assert set(found) == {(me, "one"), (me, "two")}
+
+
+class TestWhatWeSend:
+    """An event a reader's limits would drop is refused to its sender, whichever call sends it."""
+
+    @pytest.mark.asyncio
+    async def test_every_way_of_publishing_refuses_one_no_reader_would_take(self, relay):
+        client = made(relay.url)
+        recorded: list = []
+        client.set_direct_hooks(record=recorded.append)
+        await client.start()
+        me, long = client.pubkey(), "x" * (25 * KiB)
+
+        def signed(tagged: int, content: str = "") -> dict:
+            tags = [Tag.parse(["t", str(n)]) for n in range(tagged)]
+            return json.loads(EventBuilder(Kind(25050), content).tags(tags).finalize(Keys.generate()).as_json())
+        observation = DatastreamObservation(stream_name="s", timestamp=1, value=long, seq_num=1)
+        free = DatastreamMetadata(stream_name="s", nostr_pubkey=me, name="s", description="", encrypted=False,
+                                  price_per_obs=0, created_at=1, cadence_seconds=60, tags=[], metadata=None)
+        try:
+            for send in (lambda: client.publish_observation(observation, free),
+                         lambda: client.deliver_observation(observation, me),
+                         lambda: client.publish_stream_history("s", long),
+                         lambda: client.request_access("s", me, long),
+                         lambda: client.publish_event(signed(1, long))):
+                with pytest.raises(ValueError, match="bytes, and readers drop one over 24576"):
+                    await send()
+            for send in (lambda: client.publish_relay_list(["wss://r%d.example" % n for n in range(65)]),
+                         lambda: client.publish_event(signed(65))):
+                with pytest.raises(ValueError, match="65 tags, and readers drop one over 64"):
+                    await send()
+            assert relay.events == [] and recorded == [], "nothing sent, nor kept for a direct link"
+
+            assert await client.publish_event(signed(64))
+            assert await client.publish_relay_list(["wss://r%d.example" % n for n in range(64)])
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_one_of_24_kib_is_sent_and_one_a_byte_over_is_not(self, relay):
+        client = made(relay.url)
+        await client.start()
+
+        def of(size: int) -> dict:
+            def event(content: str) -> str:
+                return EventBuilder(Kind(25050), content).finalize(keys).as_json()
+            keys = Keys.generate()
+            # two bytes a character: the limit counts bytes, as the reader's library does
+            room = size - len(event(""))
+            return json.loads(event("é" * (room // 2) + "x" * (room % 2)))
+        try:
+            assert await client.publish_event(of(24 * KiB))
+            with pytest.raises(ValueError, match="24577 bytes"):
+                await client.publish_event(of(24 * KiB + 1))
+        finally:
+            await client.stop()

@@ -128,6 +128,20 @@ def _new_client(slots: int) -> Client:
             .build())
 
 
+def _refuse_unreadable(event: Event) -> None:
+    """Raise ValueError for an event a reader's limits (_new_client) would drop
+    unsaid, measured as its library does: the UTF-8 bytes of its JSON, and its
+    tags."""
+    size, tags = len(event.as_json().encode()), len(event.tags())
+    if size > EVENT_BYTE_LIMIT:
+        over = f"{size} bytes, and readers drop one over {EVENT_BYTE_LIMIT}"
+    elif tags > EVENT_TAG_LIMIT:
+        over = f"{tags} tags, and readers drop one over {EVENT_TAG_LIMIT}"
+    else:
+        return
+    raise ValueError(f"not sent: the event (kind {event.kind().as_u16()}) is {over}")
+
+
 def _d_tag(event: Event) -> str:
     """Return the event's `d` tag value, or '' if it has none."""
     for tag in event.tags():
@@ -411,6 +425,15 @@ class SatoriNostr:
             ReqTarget.auto(filters), timedelta(seconds=10),
             max_events=asked * len(self.config.relay_urls))
 
+    async def _send(self, event: Event, public: bool = False):
+        """Send a signed event to our relays: the one place one is sent. One no
+        reader would take is refused (_refuse_unreadable), before the record
+        hook sees a public one (set_direct_hooks)."""
+        _refuse_unreadable(event)
+        if public:
+            self._record_public(event)
+        return await self._client.send_event(event)
+
     async def _send_builder(self, builder: EventBuilder) -> Event:
         """Sign an EventBuilder with our keys and publish it.
 
@@ -424,7 +447,7 @@ class SatoriNostr:
         actually wanted.
         """
         signed = self._sign(builder)
-        await self._client.send_event(signed)
+        await self._send(signed)
         return signed
 
     def set_direct_hooks(self, on_signal=None, record=None) -> None:
@@ -482,8 +505,7 @@ class SatoriNostr:
         Every one we sign goes to the record hook (set_direct_hooks) first.
         """
         signed = self._sign(builder)
-        self._record_public(signed)
-        output = await self._client.send_event(signed)
+        output = await self._send(signed, public=True)
         return signed if output.success else None
 
     async def publish_event(self, event: dict) -> bool:
@@ -496,10 +518,12 @@ class SatoriNostr:
 
         Raises:
             RuntimeError: If client not running
+            ValueError: If no reader would take it (_refuse_unreadable), as
+                from every call that publishes an event
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
-        output = await self._client.send_event(Event.from_json(json.dumps(event)))
+        output = await self._send(Event.from_json(json.dumps(event)))
         return bool(output.success)
 
     async def is_connected(self) -> bool:
@@ -829,7 +853,7 @@ class SatoriNostr:
         builder = EventBuilder(
             Kind(KIND_DATASTREAM_DATA), encrypted_value).tags(tags)
         signed = self._sign(builder)
-        output = await self._client.send_event(signed)
+        output = await self._send(signed)
         if not output.success:
             return None
         self._stats["observations_sent"] += 1
