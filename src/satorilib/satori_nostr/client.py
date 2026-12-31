@@ -232,6 +232,10 @@ def _queue_budget() -> int:
 
 
 QUEUE_BYTE_BUDGET = _queue_budget()
+# What one discovery may hold, its announcements weighed as the queues' events
+# are (_weight): 1/4 of the memory, 256 MiB at least. The largest catalog of a
+# Satori relay on 2026-12-31, 34,268 announcements, weighed 236 MiB.
+DISCOVERY_BYTE_BUDGET = 8 * QUEUE_BYTE_BUDGET
 
 
 def _weight(item) -> int:
@@ -253,6 +257,19 @@ def _weight(item) -> int:
 # from another's events, so _unread_lock is held to change any queue's.
 _unread: "weakref.WeakSet[_InboundQueue]" = weakref.WeakSet()
 _unread_lock = threading.Lock()
+
+
+class DiscoveryCut(Exception):
+    """A discovery came to DISCOVERY_BYTE_BUDGET with announcements unread.
+    `datastreams` is what it had listed, newest first: a part of the relays'
+    catalog, never to be read as the whole."""
+
+    def __init__(self, relays: str, datastreams: list[DatastreamMetadata]):
+        super().__init__(
+            f"discovery on {relays} was cut short at {len(datastreams)} "
+            f"streams: it holds {DISCOVERY_BYTE_BUDGET >> 20} MiB at most, "
+            "and older announcements are left unread")
+        self.datastreams = datastreams
 
 
 class _Drops:
@@ -967,17 +984,20 @@ class SatoriNostr:
 
         Args:
             tags: Optional list of tags to filter by
-            limit: Maximum number of results (None = no cap)
+            limit: Maximum number of results (None = all of them)
 
         Returns:
             List of datastream metadata
 
         Raises:
             RuntimeError: If client not running
+            DiscoveryCut: If there is more than one discovery may hold
+                (DISCOVERY_BYTE_BUDGET); it carries what was listed
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
 
+        held = 0  # the weight of all that was read
         seen_ids: set[str] = set()
         seen_coords: set[tuple[str, str]] = set()
         datastreams = []
@@ -1007,8 +1027,15 @@ class SatoriNostr:
             # Newest first, so the first event seen per (author, d) wins.
             new.sort(key=lambda e: e.created_at().as_secs(), reverse=True)
             for event in new:
-                seen_ids.add(event.id().to_hex())
                 coord = (event.author().to_hex(), _d_tag(event))
+                # Listed or not it is remembered, and its content, or what is
+                # read from that, is what a listing holds.
+                held += _weight(
+                    (event.id().to_hex(), coord, event.content()))
+                if held > DISCOVERY_BYTE_BUDGET:
+                    raise DiscoveryCut(
+                        ", ".join(self.config.relay_urls), datastreams)
+                seen_ids.add(event.id().to_hex())
                 if coord in seen_coords:
                     continue
                 seen_coords.add(coord)

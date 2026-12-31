@@ -11,7 +11,12 @@ import pytest
 import pytest_asyncio
 from nostr_sdk import EventBuilder, Keys, Kind, Tag, Timestamp
 
-from satorilib.satori_nostr import SatoriNostr, SatoriNostrConfig
+from satorilib.satori_nostr import (
+    DiscoveryCut,
+    SatoriNostr,
+    SatoriNostrConfig,
+)
+from satorilib.satori_nostr import client as client_module
 from satorilib.satori_nostr.models import (
     KIND_DATASTREAM_ANNOUNCE,
     DatastreamMetadata,
@@ -36,12 +41,12 @@ def signed_event(keys: Keys, kind: int, content: str, tags: list[list[str]],
 
 
 def announcement(keys: Keys, stream_name: str, created_at: int,
-                 deleted: bool = False) -> dict:
+                 deleted: bool = False, description: str = "") -> dict:
     meta = DatastreamMetadata(
         stream_name=stream_name,
         nostr_pubkey=keys.public_key().to_hex(),
         name=stream_name,
-        description="",
+        description=description,
         encrypted=False,
         price_per_obs=0,
         created_at=created_at,
@@ -170,6 +175,121 @@ def observation(keys: Keys, stream_name: str, created_at: int,
     return signed_event(
         keys, KIND_DATASTREAM_DATA, obs.to_json(),
         [["d", stream_name], ["stream", stream_name]], created_at)
+
+
+class TestDiscoveryBudget:
+    """A discovery holds DISCOVERY_BYTE_BUDGET at most: every announcement it
+    reads is weighed (_weight), and one that would pass the budget raises."""
+
+    @staticmethod
+    async def discovers(relay, limit=None):
+        client = await started_client(relay.url, relay)
+        try:
+            before = relay.req_count
+            streams = await client.discover_datastreams(limit=limit)
+            return streams, relay.req_count - before
+        finally:
+            await client.stop()
+
+    @staticmethod
+    def budget_of(monkeypatch, announcements: int):
+        """Room for that many, each weighing 1."""
+        monkeypatch.setattr(client_module, "_weight", lambda item: 1)
+        monkeypatch.setattr(
+            client_module, "DISCOVERY_BYTE_BUDGET", announcements)
+
+    def test_the_budget_is_a_share_of_the_memory(self):
+        assert (client_module.DISCOVERY_BYTE_BUDGET
+                == 8 * client_module._queue_budget())
+
+    @pytest.mark.asyncio
+    async def test_one_past_the_budget_raises_with_what_it_listed(
+            self, capped_relay, monkeypatch):
+        """The newest are listed, and it asks for no more pages."""
+        self.budget_of(monkeypatch, 1200)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(1700):
+            capped_relay.events.append(announcement(keys, f"s{i}", now - i))
+
+        client = await started_client(capped_relay.url, capped_relay)
+        try:
+            before = capped_relay.req_count
+            with pytest.raises(DiscoveryCut) as cut:
+                await client.discover_datastreams(limit=None)
+            reqs = capped_relay.req_count - before
+        finally:
+            await client.stop()
+
+        assert [s.stream_name for s in cut.value.datastreams] == [
+            f"s{i}" for i in range(1200)]
+        assert reqs == 3
+        assert capped_relay.url in str(cut.value)
+
+    @pytest.mark.asyncio
+    async def test_all_within_the_budget_is_the_whole_list(
+            self, capped_relay, monkeypatch):
+        self.budget_of(monkeypatch, 1200)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(1200):
+            capped_relay.events.append(announcement(keys, f"s{i}", now - i))
+
+        streams, _ = await self.discovers(capped_relay)
+
+        assert len(streams) == 1200
+
+    @pytest.mark.asyncio
+    async def test_a_limit_met_within_the_budget_is_not_cut(
+            self, capped_relay, monkeypatch):
+        self.budget_of(monkeypatch, 100)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(700):
+            capped_relay.events.append(announcement(keys, f"s{i}", now - i))
+
+        streams, _ = await self.discovers(capped_relay, limit=100)
+
+        assert len(streams) == 100
+
+    @pytest.mark.parametrize("unlisted", ["deleted", "replaced"])
+    @pytest.mark.asyncio
+    async def test_those_not_listed_are_held_too(
+            self, capped_relay, monkeypatch, unlisted):
+        """A deleted listing, or an older version of one, is remembered."""
+        self.budget_of(monkeypatch, 600)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(700):
+            capped_relay.events.append(announcement(
+                keys, "s" if unlisted == "replaced" else f"s{i}", now - i,
+                deleted=unlisted == "deleted"))
+
+        with pytest.raises(DiscoveryCut) as cut:
+            await self.discovers(capped_relay)
+
+        assert len(cut.value.datastreams) == (unlisted == "replaced")
+
+    @pytest.mark.asyncio
+    async def test_the_budget_is_of_weight_not_of_number(
+            self, capped_relay, monkeypatch):
+        """200 small announcements fit where 200 large ones do not."""
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", 2 << 20)
+        keys = Keys.generate()
+        now = int(time.time())
+        for i in range(200):
+            capped_relay.events.append(announcement(keys, f"s{i}", now - i))
+        streams, _ = await self.discovers(capped_relay)
+        assert len(streams) == 200
+
+        capped_relay.events.clear()
+        for i in range(200):
+            capped_relay.events.append(announcement(
+                keys, f"s{i}", now - i, description="x" * 4000))
+        with pytest.raises(DiscoveryCut) as cut:
+            await self.discovers(capped_relay)
+        # 16,000 bytes and more each, of the 2 MiB
+        assert 60 < len(cut.value.datastreams) < 132
 
 
 class TestBatchedLookups:
