@@ -77,7 +77,7 @@ FILTER_CHUNK_SIZE = 200
 # for nothing. Requests of many names are kept well below it.
 REQUEST_BYTE_LIMIT = 60_000
 FOLLOW_SUBSCRIPTION_ID = "satori-follow"
-# Seconds between two warnings of an _InboundQueue that goes on dropping.
+# Seconds between two warnings of one that goes on dropping (_Drops).
 DROP_WARN_EVERY = 600
 # What a nostr-sdk Client takes in (_new_client), before our code reads any of
 # it. An event over EVENT_BYTE_LIMIT, or a relay's message over
@@ -95,6 +95,12 @@ MESSAGE_BYTE_LIMIT = 25 * 1024
 EVENT_TAG_LIMIT = 64
 NOTIFICATION_SLOTS = 4096
 LINK_NOTIFICATION_SLOTS = 1024
+# A direct link's peer is any stranger who publishes a stream, so a frame of its
+# that no honest link sends is not given to the link's client at all
+# (LinkFrames): one over MESSAGE_BYTE_LIMIT, or an event whose tags hold more
+# than LINK_TAG_VALUE_LIMIT values in all. A tag of ours is a name and a value,
+# and there are EVENT_TAG_LIMIT of them at most.
+LINK_TAG_VALUE_LIMIT = 2 * EVENT_TAG_LIMIT
 
 # The nostr-sdk Clients no SatoriNostr is using. A Client that is let go of is
 # sometimes never freed by its Rust side (~6.17 MB left behind each time; it
@@ -140,6 +146,38 @@ def _refuse_unreadable(event: Event) -> None:
     else:
         return
     raise ValueError(f"not sent: the event (kind {event.kind().as_u16()}) is {over}")
+
+
+def _once(pairs: list) -> dict:
+    """A JSON object's members, for json.loads; ValueError where a name is said
+    twice."""
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("a name said twice")
+    return members
+
+
+def _honest_frame(frame: str) -> bool:
+    """Whether an honest direct link could have sent `frame`: MESSAGE_BYTE_LIMIT
+    bytes at most; a JSON list with no name said twice; and, of an EVENT, three
+    parts, the event an object whose tags are lists holding
+    LINK_TAG_VALUE_LIMIT values at most. What cannot be read so is refused: the
+    library reads more than NIP-01's forms, an event written as a list among
+    them."""
+    try:
+        if len(frame) > MESSAGE_BYTE_LIMIT or len(frame.encode()) > MESSAGE_BYTE_LIMIT:
+            return False
+        message = json.loads(frame, object_pairs_hook=_once)
+        if not isinstance(message, list):
+            return False
+        if message[0] != "EVENT":
+            return True
+        _, _, event = message
+        tags = event["tags"]
+        return (isinstance(tags, list) and all(isinstance(t, list) for t in tags)
+                and sum(map(len, tags)) <= LINK_TAG_VALUE_LIMIT)
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+        return False
 
 
 def _d_tag(event: Event) -> str:
@@ -199,7 +237,63 @@ _unread: "weakref.WeakSet[_InboundQueue]" = weakref.WeakSet()
 _unread_lock = threading.Lock()
 
 
-class _InboundQueue(asyncio.Queue):
+class _Drops:
+    """What is dropped, counted (`dropped`) and never silent: a warning says so
+    when dropping begins, then one each DROP_WARN_EVERY while it goes on. `said`
+    is the warning's text: it takes `of`, then how many since the last one and
+    how many in all."""
+
+    def __init__(self, said: str, *of: str):
+        self.dropped = 0
+        self._said, self._of = said, of
+        self._told = 0  # how many of `dropped` a warning has said
+        self._next_warning: asyncio.TimerHandle | None = None
+        self._warning_loop: asyncio.AbstractEventLoop | None = None
+
+    def _tell(self) -> None:
+        """Warn now, unless a warning is due already."""
+        # It is due on the loop it was set on, which may be that of a thread
+        # that has since ended.
+        if self._next_warning is None or self._warning_loop.is_closed():
+            self._warn()
+
+    def _warn(self, again: bool = True) -> None:
+        """Say what was dropped since the last warning, if anything, and then
+        (`again`) look once more in DROP_WARN_EVERY."""
+        new, self._told = self.dropped - self._told, self.dropped
+        self._next_warning = None
+        if new:
+            log.warning(self._said, *self._of, new, self.dropped)
+            if again:
+                self._warning_loop = asyncio.get_running_loop()
+                self._next_warning = self._warning_loop.call_later(
+                    DROP_WARN_EVERY, self._warn)
+
+    def end(self) -> None:
+        """For one that stops: say now what no warning has yet."""
+        if self._next_warning is not None:
+            self._next_warning.cancel()
+        self._warn(again=False)
+
+
+class LinkFrames(_Drops):
+    """A direct link's frames from its peer: each is asked of this before the
+    link's client is given it, and False is for one no honest link sends
+    (_honest_frame), counted and warned of as `label`'s."""
+
+    def __init__(self, label: str):
+        super().__init__("direct link %s: dropped %d frames no honest link "
+                         "sends (%d in all)", label)
+
+    def __call__(self, frame: str) -> bool:
+        if _honest_frame(frame):
+            return True
+        self.dropped += 1
+        self._tell()
+        return False
+
+
+class _InboundQueue(_Drops, asyncio.Queue):
     """Inbound events of one kind, unread.
 
     All of these in the process weigh QUEUE_BYTE_BUDGET at most together. Past
@@ -207,19 +301,15 @@ class _InboundQueue(asyncio.Queue):
     until the rest fit, so a reader that far behind can lose events nothing
     later replaces, while a queue holding little loses none. One that alone
     is more (or too deep to weigh) is not kept, so put() never waits.
-    `dropped` counts what this queue lost; a warning says so when dropping
-    begins, then one each DROP_WARN_EVERY while it goes on.
+    What this queue lost is counted and warned of (_Drops).
     """
 
     def __init__(self, kind: str, relays: str):
-        super().__init__()
+        asyncio.Queue.__init__(self)
+        _Drops.__init__(self, "unread %s queue (%s): dropped %d it could not "
+                              "hold (%d in all)", kind, relays)
         self.kind = kind
-        self.dropped = 0
-        self._relays = relays
         self._bytes = 0
-        self._told = 0  # how many of `dropped` a warning has said
-        self._next_warning: asyncio.TimerHandle | None = None
-        self._warning_loop: asyncio.AbstractEventLoop | None = None
         with _unread_lock:
             _unread.add(self)
 
@@ -245,10 +335,7 @@ class _InboundQueue(asyncio.Queue):
                     over -= gone
                     lost.add(most)
         for queue in lost:
-            # A warning is due on the loop it was set on, which may be that
-            # of a thread that has since ended.
-            if queue._next_warning is None or queue._warning_loop.is_closed():
-                queue._warn()
+            queue._tell()
 
     async def get(self):
         while True:
@@ -264,25 +351,6 @@ class _InboundQueue(asyncio.Queue):
             weight, item = self._queue.popleft()
             self._bytes -= weight
         return item
-
-    def _warn(self, again: bool = True) -> None:
-        """Say what was dropped since the last warning, if anything, and then
-        (`again`) look once more in DROP_WARN_EVERY."""
-        new, self._told = self.dropped - self._told, self.dropped
-        self._next_warning = None
-        if new:
-            log.warning("unread %s queue (%s): dropped %d it could not hold (%d in all)",
-                        self.kind, self._relays, new, self.dropped)
-            if again:
-                self._warning_loop = asyncio.get_running_loop()
-                self._next_warning = self._warning_loop.call_later(
-                    DROP_WARN_EVERY, self._warn)
-
-    def end(self) -> None:
-        """For a client that stops: say now what no warning has yet."""
-        if self._next_warning is not None:
-            self._next_warning.cancel()
-        self._warn(again=False)
 
 
 class SatoriNostr:

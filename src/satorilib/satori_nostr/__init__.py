@@ -2,7 +2,7 @@
 
 __version__ = "0.1.0"
 
-from .client import SatoriNostr
+from .client import LinkFrames, SatoriNostr
 from .models import (
     DatastreamMetadata,
     DatastreamObservation,
@@ -49,6 +49,7 @@ from .encryption import (
 __all__ = [
     # Main Client
     "SatoriNostr",
+    "LinkFrames",
 
     # Models
     "DatastreamMetadata",
