@@ -6,7 +6,6 @@ import requests
 from datetime import datetime, timedelta
 from satorilib import logging
 from satorilib.wallet import Wallet
-from satorilib.concepts.structs import Stream
 
 
 def registerProof(
@@ -77,15 +76,11 @@ class SatoriServerClient(object):
         from satorilib.config import get_central_url
         default_url = get_central_url()
         self.url = url or default_url
-        self.topicTime: dict[str, float] = {}
         self.lastCheckin: int = 0
         # JWT token storage
         self._access_token: Optional[str] = None
         self._refresh_token: Optional[str] = None
         self._token_expiry: Optional[datetime] = None
-
-    def setTopicTime(self, topic: str):
-        self.topicTime[topic] = time.time()
 
     def _getChallenge(self, fallback: bool = True) -> Union[str, None]:
         """A challenge from the server. With none to be had: the time, which the
@@ -553,69 +548,6 @@ class SatoriServerClient(object):
         except Exception as e:
             logging.warning(f'inputs not reported to central: {e}', color='yellow')
             return None
-
-    def publish(
-        self,
-        topic: str,
-        data: str,
-        observationTime: str,
-        observationHash: str,
-        isPrediction: bool = True,
-        useAuthorizedCall: bool = True,
-    ) -> Union[bool, None]:
-        ''' publish predictions '''
-        #logging.info(f'publishing', color='blue')
-        # if not isPrediction and self.topicTime.get(topic, 0) > time.time() - (Stream.minimumCadence*.95):
-        #    return
-        # if isPrediction and self.topicTime.get(topic, 0) > time.time() - 60*60:
-        #    return
-        lastPublishTime = self.topicTime.get(topic, 0)
-        timeSinceLastPublish = time.time() - lastPublishTime
-        minInterval = Stream.minimumCadence * 0.95
-
-        if timeSinceLastPublish < minInterval:
-            timeUntilNext = int(minInterval - timeSinceLastPublish)
-            minutesUntilNext = timeUntilNext // 60
-            secondsUntilNext = timeUntilNext % 60
-            logging.debug(
-                f'Rate limited: skipping {"prediction" if isPrediction else "observation"} publish '
-                f'(next publish in {minutesUntilNext}m {secondsUntilNext}s)',
-                color='cyan')
-            return
-        self.setTopicTime(topic)
-        try:
-            if isPrediction:
-                # Call our new v1 API for predictions
-                response = self._makeAuthenticatedCall(
-                    function=requests.post,
-                    endpoint='/api/v1/prediction/post',
-                    payload=json.dumps({
-                        'value': str(data),
-                        'observed_at': str(observationTime),
-                        'hash': str(observationHash),
-                    }))
-            else:
-                # Observations not yet supported by our API
-                # TODO: Implement /api/v1/observation/post endpoint
-                logging.warning('Observation publishing not yet supported by API', color='yellow')
-                return None
-
-            if response.status_code == 200:
-                return True
-            if response.status_code > 399:
-                logging.warning(
-                    f'Prediction rejected with status {response.status_code}: {response.text}',
-                    color='yellow')
-                return None
-            if response.text.lower() in ['fail', 'null', 'none', 'error']:
-                logging.warning(f'Prediction failed: {response.text}', color='yellow')
-                return False
-        except Exception as e:
-            logging.warning(
-                f'Unable to publish prediction: {str(e)}. Will retry later.',
-                color='yellow')
-            return None
-        return True
 
     def publishPredictionsBatch(self, predictions: list[dict]) -> Union[dict, None]:
         """
