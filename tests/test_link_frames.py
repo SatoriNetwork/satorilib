@@ -96,7 +96,8 @@ MANY = event(of_values(129))
 @pytest.mark.parametrize("sent", [
     frame(as_list(MANY)),                                      # the library reads an event written as a list
     frame(as_list(FINE)),
-    '["EVENT","s",%s,%s]' % (FINE, MANY),                      # the library reads the first of the two
+    '["EVENT","s",%s,%s]' % (FINE, MANY),                      # the library reads the first of the two,
+    '["EVENT","s",%s,%s]' % (MANY, FINE),                      # so the one looked at must not be the last
     '["EVENT","s"]',
     frame(FINE[:-1] + ',"tags":[]}'),
     frame('{"tags":' + json.dumps(of_values(129)) + "," + FINE[1:]),
@@ -107,7 +108,7 @@ MANY = event(of_values(129))
     frame(json.dumps({k: v for k, v in json.loads(FINE).items() if k != "tags"})),
     frame(json.dumps(FINE)),                                   # an event as a string of JSON
     '{"0":"EVENT"}', '"EVENT"', "7", "[]", "not JSON", "\ud800",
-], ids=["list", "small list", "two events", "no event", "tags twice", "tags twice, the other first",
+], ids=["list", "small list", "two events", "two events, the big one first", "no event", "tags twice", "tags twice, the other first",
         "unknown name twice", "long number", "tags a string", "a tag an object", "no tags", "event a string",
         "object", "string", "number", "empty", "not JSON", "not text"])
 def test_what_cannot_be_read_as_nip_01_has_it_is_not_given(sent):
