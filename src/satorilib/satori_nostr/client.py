@@ -80,17 +80,24 @@ FOLLOW_SUBSCRIPTION_ID = "satori-follow"
 # Seconds between two warnings of one that goes on dropping (_Drops).
 DROP_WARN_EVERY = 600
 # What a nostr-sdk Client takes in (_new_client), before our code reads any of
-# it. An event over EVENT_BYTE_LIMIT, or a relay's message over
-# MESSAGE_BYTE_LIMIT (the event and 1 KiB for its envelope), is dropped unsaid:
-# a history piece of 750 rows, the largest we build of numbers, is under 20 KiB
-# at its worst. So is one over EVENT_TAG_LIMIT tags: ours carry 7 at most, an
-# announcement one more for each topic. Of what our listener has not read yet
-# the library keeps the newest of its notification slots, an event taking two:
-# a relay's client 2048 events, a direct link's 512. A connect burst can be
-# more: a relay caps what it sends for each filter (strfry: 500), and one
-# request holds several. Past those numbers, a burst the listener has not read
-# loses its oldest, unsaid. What a fetch brings passes through the same slots.
-EVENT_BYTE_LIMIT = 24 * 1024
+# it. A relay's message over MESSAGE_BYTE_LIMIT (the largest event and 1 KiB for
+# its envelope) is dropped unsaid, and so is an event over EVENT_TAG_LIMIT tags:
+# ours carry 7 at most, an announcement one more for each topic. A relay's
+# client takes an event only where it answers a request of ours and matches its
+# filter (verify_subscriptions), and only up to its kind's size (_byte_limit):
+# a piece of a stream's history of 750 rows, the largest we build of numbers, is
+# under 20 KiB at its worst, and our largest other event is a link setup of
+# 6.5 KB. The two go together: without the first a relay could put an event of
+# the history's size into any subscription. A direct link's client has neither,
+# since its peer's frames are judged before it (LinkFrames), and takes any event
+# up to HISTORY_BYTE_LIMIT. Of what our listener has not read yet the library
+# keeps the newest of its notification slots, an event taking two: a relay's
+# client 2048 events, a direct link's 512. A connect burst can be more: a relay
+# caps what it sends for each filter (strfry: 500), and one request holds
+# several. Past those numbers, a burst the listener has not read loses its
+# oldest, unsaid. What a fetch brings passes through the same slots.
+EVENT_BYTE_LIMIT = 8 * 1024
+HISTORY_BYTE_LIMIT = 24 * 1024
 MESSAGE_BYTE_LIMIT = 25 * 1024
 EVENT_TAG_LIMIT = 64
 NOTIFICATION_SLOTS = 4096
@@ -119,33 +126,44 @@ _idle_link_clients: list[Client] = []
 log = logging.getLogger(__name__)
 
 
-def _new_client(slots: int) -> Client:
-    """A nostr-sdk Client with that many notification slots: the one place one
-    is built."""
+def _byte_limit(kind: int) -> int:
+    """The most bytes of JSON a relay's client takes in an event of `kind`."""
+    return HISTORY_BYTE_LIMIT if kind == KIND_STREAM_HISTORY else EVENT_BYTE_LIMIT
+
+
+def _new_client(link: bool) -> Client:
+    """A nostr-sdk Client, a direct link's or a relay's: the one place one is
+    built."""
     limits = (RelayLimits()
               .message_max_size(MESSAGE_BYTE_LIMIT)
-              .event_max_size(EVENT_BYTE_LIMIT)
+              .event_max_size(HISTORY_BYTE_LIMIT if link else EVENT_BYTE_LIMIT)
               .event_max_num_tags(EVENT_TAG_LIMIT)
               # the library has its own for a contact list: 10,000
               .event_max_num_tags_per_kind(Kind(3), EVENT_TAG_LIMIT))
-    return (ClientBuilder()
-            .relay_limits(limits)
-            .notification_channel_size(slots)
-            .build())
+    builder = ClientBuilder()
+    if link:
+        builder = builder.notification_channel_size(LINK_NOTIFICATION_SLOTS)
+    else:
+        limits = limits.event_max_size_per_kind(
+            Kind(KIND_STREAM_HISTORY), _byte_limit(KIND_STREAM_HISTORY))
+        builder = (builder.notification_channel_size(NOTIFICATION_SLOTS)
+                   .verify_subscriptions(True))
+    return builder.relay_limits(limits).build()
 
 
 def _refuse_unreadable(event: Event) -> None:
-    """Raise ValueError for an event a reader's limits (_new_client) would drop
+    """Raise ValueError for an event a relay's reader (_new_client) would drop
     unsaid, measured as its library does: the UTF-8 bytes of its JSON, and its
     tags."""
     size, tags = len(event.as_json().encode()), len(event.tags())
-    if size > EVENT_BYTE_LIMIT:
-        over = f"{size} bytes, and readers drop one over {EVENT_BYTE_LIMIT}"
+    kind = event.kind().as_u16()
+    if size > _byte_limit(kind):
+        over = f"{size} bytes, and readers drop one over {_byte_limit(kind)}"
     elif tags > EVENT_TAG_LIMIT:
         over = f"{tags} tags, and readers drop one over {EVENT_TAG_LIMIT}"
     else:
         return
-    raise ValueError(f"not sent: the event (kind {event.kind().as_u16()}) is {over}")
+    raise ValueError(f"not sent: the event (kind {kind}) is {over}")
 
 
 def _once(pairs: list) -> dict:
@@ -436,6 +454,9 @@ class SatoriNostr:
         # Authors whose public events (observations)
         # this client follows; see set_followed_authors().
         self._followed = None
+        # and the id of the request that asks for them, the how many-th (_follow)
+        self._follow_id = FOLLOW_SUBSCRIPTION_ID
+        self._follows = 0
 
         # A direct link's two ends (config.direct; see set_direct_hooks()):
         # where a setup message goes, and who is told of each public event
@@ -487,8 +508,10 @@ class SatoriNostr:
 
     async def _fetch(self, filters: list[Filter], asked: int) -> list[Event]:
         """The events our relays hold for these filters, `asked` of them from
-        each relay at most. Sent more than that, the fetch ends there and
-        raises, so what is taken in is never more than was asked for."""
+        each relay at most, so what is taken in is never more than was asked
+        for. A relay's client is not given what a relay sends past the limit of
+        a request of one filter (_new_client); past what several ask for, the
+        fetch ends there and raises."""
         return await self._client.fetch_events(
             ReqTarget.auto(filters), timedelta(seconds=10),
             max_events=asked * len(self.config.relay_urls))
@@ -628,8 +651,7 @@ class SatoriNostr:
         # An idle Client of an earlier SatoriNostr is taken in preference to a
         # new one (see _idle_clients); popped, so no other SatoriNostr has it.
         pool = self._pool()
-        self._client = pool.pop() if pool else _new_client(
-            LINK_NOTIFICATION_SLOTS if self.config.link else NOTIFICATION_SLOTS)
+        self._client = pool.pop() if pool else _new_client(self.config.link)
         try:
             # Add relays
             for relay_url in self.config.relay_urls:
@@ -952,7 +974,6 @@ class SatoriNostr:
 
         Raises:
             RuntimeError: If client not running
-            NostrSdkError: If a relay sends more than a page was asked for
         """
         if not self._running or not self._client:
             raise RuntimeError("Client not running")
@@ -1581,12 +1602,17 @@ class SatoriNostr:
             return
         self._followed = None  # if the request below fails, the next call tries again
         try:
-            await self._client.unsubscribe(FOLLOW_SUBSCRIPTION_ID)
+            await self._client.unsubscribe(self._follow_id)
         except Exception:
             pass  # nothing to close yet
         if filters:
+            # Named anew each time: a relay may answer our CLOSE with CLOSED,
+            # which would end the new request too were the two named alike,
+            # and every value of it would then be refused (_new_client).
+            self._follows += 1
+            self._follow_id = f"{FOLLOW_SUBSCRIPTION_ID}-{self._follows}"
             await self._client.subscribe(
-                ReqTarget.auto(filters), id=FOLLOW_SUBSCRIPTION_ID)
+                ReqTarget.auto(filters), id=self._follow_id)
         self._followed = followed
 
     async def _subscribe_defaults(self) -> None:
@@ -1618,7 +1644,7 @@ class SatoriNostr:
             return
         public_filter = Filter().kind(Kind(KIND_DATASTREAM_DATA))
         await self._client.subscribe(
-            ReqTarget.auto([public_filter]), id=FOLLOW_SUBSCRIPTION_ID)
+            ReqTarget.auto([public_filter]), id=self._follow_id)
 
     async def _event_listener(self, notifications) -> None:
         """Background task that drains incoming Nostr events."""
