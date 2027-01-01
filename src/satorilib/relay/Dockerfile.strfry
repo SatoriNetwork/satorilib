@@ -1,2 +1,2 @@
 FROM dockurr/strfry:latest
-COPY strfry.conf /etc/strfry.conf
+COPY strfry.conf write-policy.py /etc/

@@ -57,7 +57,7 @@ After changing `strfry.conf` or `.env`, `docker compose up -d --build` is enough
 
 ## Disk
 
-The relay takes at most 8 GiB of disk for events (`mapsize` in `strfry.conf`) and 60 MB for logs (`logging` in `docker-compose.yml`), so nobody who writes to it can fill the machine. A full relay still answers but refuses new events until it is emptied: `docker compose down -v`, then `docker compose up -d`.
+The relay stores only the kinds of event Satori's programs write (`write-policy.py`) and refuses any other. It takes at most 8 GiB of disk for events (`mapsize` in `strfry.conf`) and 60 MB for logs (`logging` in `docker-compose.yml`), so nobody who writes to it can fill the machine. A full relay still answers but refuses new events until it is emptied: `docker compose down -v`, then `docker compose up -d`.
 
 ## Configuration
 
