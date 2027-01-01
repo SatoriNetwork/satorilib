@@ -247,7 +247,7 @@ class TestSignalDispatch:
             await peer.publish_observation(observation(seq=3), metadata(subscriber_keys))
             got = await asyncio.wait_for(us._observation_queue.get(), 5)
             assert got.observation.seq_num == 3
-            assert "direct setup handler failed: the setup broke" in caplog.text  # said, not left to asyncio's "never retrieved"
+            assert "direct setup handler failed: RuntimeError('the setup broke')" in caplog.text  # said, not left to asyncio's "never retrieved"
         finally:
             await peer.stop()
             await us.stop()

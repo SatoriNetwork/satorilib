@@ -198,6 +198,12 @@ def _honest_frame(frame: str) -> bool:
         return False
 
 
+def _named(relay_urls: list[str]) -> str:
+    """The relays as a message names them. A URL is whatever its lister wrote:
+    one with a character that does not print is named by its repr."""
+    return ", ".join(u if u.isprintable() else repr(u) for u in relay_urls)
+
+
 def _d_tag(event: Event) -> str:
     """Return the event's `d` tag value, or '' if it has none."""
     for tag in event.tags():
@@ -459,7 +465,7 @@ class SatoriNostr:
         self._slot_stamps: dict[tuple[int, str], int] = {}
 
         # Event queues for async iteration, bounded together (_InboundQueue)
-        relays = ", ".join(config.relay_urls)
+        relays = _named(config.relay_urls)
         self._observation_queue: asyncio.Queue[InboundObservation] = (
             _InboundQueue("observation", relays))
         self._payment_queue: asyncio.Queue[InboundPayment] = (
@@ -605,7 +611,7 @@ class SatoriNostr:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.warning("direct setup handler failed: %s", e)
+            log.warning("direct setup handler failed: %r", e)
 
     async def _send_public(self, builder: EventBuilder) -> Event | None:
         """As _send_builder, for the public events (announcement, observation,
@@ -1047,7 +1053,7 @@ class SatoriNostr:
                                     and metadata.stream_name == coord[1]):
                                 listed = metadata
                     except Exception as e:
-                        print(f"Error parsing datastream metadata: {e}")
+                        print(f"Error parsing datastream metadata: {e!r}")
                 # Listed or not, its id and coordinate are remembered. Its
                 # content, or what is read from that, is kept only if listed.
                 # The name is never parsed, so it weighs by its length alone:
@@ -1058,7 +1064,7 @@ class SatoriNostr:
                                  event.content() if listed else ""))
                 if held > DISCOVERY_BYTE_BUDGET:
                     raise DiscoveryCut(
-                        ", ".join(self.config.relay_urls), datastreams)
+                        _named(self.config.relay_urls), datastreams)
                 seen_ids.add(event.id().to_hex())
                 seen_coords.add(coord)
                 if listed:
@@ -1191,7 +1197,7 @@ class SatoriNostr:
                     continue
                 found[key] = DatastreamMetadata.from_json(event.content())
             except Exception as e:
-                print(f"Error parsing datastream metadata: {e}")
+                print(f"Error parsing datastream metadata: {e!r}")
         return found
 
     async def publish_stream_history(self, d: str, content: str) -> str | None:
@@ -1711,7 +1717,7 @@ class SatoriNostr:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print(f"Error in event listener: {e}")
+            print(f"Error in event listener: {e!r}")
 
     async def _handle_event(self, event: Event) -> None:
         """Handle a received Nostr event.
@@ -1810,9 +1816,9 @@ class SatoriNostr:
             self._stats["observations_received"] += 1
 
         except EncryptionError as e:
-            print(f"Failed to decrypt observation: {e}")
+            print(f"Failed to decrypt observation: {e!r}")
         except Exception as e:
-            print(f"Error handling observation event: {e}")
+            print(f"Error handling observation event: {e!r}")
 
     async def _handle_payment_event(self, event: Event) -> None:
         """Handle a payment notification event (kind 34603)."""
@@ -1840,9 +1846,9 @@ class SatoriNostr:
             self._stats["payments_received"] += 1
 
         except EncryptionError as e:
-            print(f"Failed to decrypt payment: {e}")
+            print(f"Failed to decrypt payment: {e!r}")
         except Exception as e:
-            print(f"Error handling payment event: {e}")
+            print(f"Error handling payment event: {e!r}")
 
     async def _handle_subscription_event(self, event: Event) -> None:
         """Handle a subscription announcement event (kind 34602).
@@ -1872,7 +1878,7 @@ class SatoriNostr:
                 ))
 
         except Exception as e:
-            print(f"Error handling subscription event: {e}")
+            print(f"Error handling subscription event: {e!r}")
 
     async def _handle_access_request_event(self, event: Event) -> None:
         """Handle an incoming access request (kind 34609, producer side).
