@@ -55,6 +55,10 @@ If you put Caddy or nginx in front for TLS, that proxy needs room for the same n
 
 After changing `strfry.conf` or `.env`, `docker compose up -d --build` is enough: nginx finds the new strfry container by itself.
 
+## Disk
+
+The relay takes at most 8 GiB of disk for events (`mapsize` in `strfry.conf`) and 60 MB for logs (`logging` in `docker-compose.yml`), so nobody who writes to it can fill the machine. A full relay still answers but refuses new events until it is emptied: `docker compose down -v`, then `docker compose up -d`.
+
 ## Configuration
 
 | Variable | Required | Description |
