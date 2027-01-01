@@ -311,6 +311,63 @@ class TestDiscoveryBudget:
 
         assert cut.value.datastreams == []
 
+    @pytest.mark.parametrize(
+        "unlisted", ["forged", "replaced", "deleted", "not JSON"])
+    @pytest.mark.asyncio
+    async def test_the_content_of_one_not_listed_is_not_weighed(
+            self, capped_relay, monkeypatch, unlisted):
+        """It is not kept, so however heavy it is the list stays whole."""
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", 2 << 20)
+        keys, other = Keys.generate(), Keys.generate()
+        now = int(time.time())
+        heavy = "{" * 6000
+        assert client_module._weight(heavy) > 1 << 20
+        capped_relay.events.append(announcement(keys, "s", now))
+        for i in range(1, 21):
+            name, at = "s" if unlisted == "replaced" else f"j{i}", now - i
+            if unlisted == "not JSON":
+                event = signed_event(keys, KIND_DATASTREAM_ANNOUNCE, heavy,
+                                     [["d", name]], at)
+            elif unlisted == "forged":
+                meta = announcement(other, name, at, description=heavy)
+                event = signed_event(keys, KIND_DATASTREAM_ANNOUNCE,
+                                     meta["content"], [["d", name]], at)
+            else:
+                event = announcement(keys, name, at, description=heavy,
+                                     deleted=unlisted == "deleted")
+            capped_relay.events.append(event)
+        for i in range(200):
+            capped_relay.events.append(
+                announcement(keys, f"s{i}", now - 100 - i))
+
+        streams, _ = await self.discovers(capped_relay)
+
+        assert [s.stream_name for s in streams] == [
+            "s", *(f"s{i}" for i in range(200))]
+
+    @pytest.mark.asyncio
+    async def test_a_name_is_weighed_by_its_length_whatever_its_marks(
+            self, capped_relay, monkeypatch):
+        """It is never parsed, so it holds what any name of its length does."""
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", 2 << 20)
+        keys = Keys.generate()
+        now = int(time.time())
+        marks = "{[,:" * 1500
+        assert client_module._weight(marks) > 1 << 19
+        capped_relay.events.append(announcement(keys, "s", now))
+        for i in range(1, 21):
+            capped_relay.events.append(signed_event(
+                keys, KIND_DATASTREAM_ANNOUNCE, "",
+                [["d", f"{i}-{marks}"]], now - i))
+        for i in range(200):
+            capped_relay.events.append(
+                announcement(keys, f"s{i}", now - 100 - i))
+
+        streams, _ = await self.discovers(capped_relay)
+
+        assert [s.stream_name for s in streams] == [
+            "s", *(f"s{i}" for i in range(200))]
+
     @pytest.mark.asyncio
     async def test_the_name_an_announcement_is_filed_under_is_weighed(
             self, capped_relay, monkeypatch):

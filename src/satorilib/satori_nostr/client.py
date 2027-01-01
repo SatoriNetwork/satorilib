@@ -232,9 +232,10 @@ def _queue_budget() -> int:
 
 
 QUEUE_BYTE_BUDGET = _queue_budget()
-# What one discovery may hold, its announcements weighed as the queues' events
-# are (_weight): 1/4 of the memory, 256 MiB at least. The largest catalog of a
-# Satori relay on 2026-12-31, 34,268 announcements, weighed 236 MiB.
+# What one discovery may hold, what it keeps of its announcements weighed as the
+# queues' events are (_weight): 1/4 of the memory, 256 MiB at least. The largest
+# catalog of a Satori relay on 2026-12-31, 35,373 announcements of which 34,814
+# are listed, weighs 242 MiB.
 DISCOVERY_BYTE_BUDGET = 8 * QUEUE_BYTE_BUDGET
 
 
@@ -1030,34 +1031,40 @@ class SatoriNostr:
             new.sort(key=lambda e: e.created_at().as_secs(), reverse=True)
             for event in new:
                 coord = (event.author().to_hex(), _d_tag(event))
-                # Listed or not it is remembered, and its content, or what is
-                # read from that, is what a listing holds.
-                held += _weight(
-                    (event.id().to_hex(), coord, event.content()))
+                listed = None
+                if coord not in seen_coords:
+                    try:
+                        # Skip events with status=deleted tag (tombstones)
+                        if not _is_tombstone(event):
+                            metadata = DatastreamMetadata.from_json(
+                                event.content())
+                            # The content is only what its author typed: a
+                            # listing that names another publisher, or another
+                            # stream than the one it is filed under, is forged
+                            # (it could carry its own price and payee for
+                            # somebody else's stream).
+                            if (metadata.nostr_pubkey == coord[0]
+                                    and metadata.stream_name == coord[1]):
+                                listed = metadata
+                    except Exception as e:
+                        print(f"Error parsing datastream metadata: {e}")
+                # Listed or not, its id and coordinate are remembered. Its
+                # content, or what is read from that, is kept only if listed.
+                # The name is never parsed, so it weighs by its length alone:
+                # as that many plain characters, whatever _weight would read
+                # into its marks.
+                held += _weight((event.id().to_hex(),
+                                 (coord[0], "x" * len(coord[1])),
+                                 event.content() if listed else ""))
                 if held > DISCOVERY_BYTE_BUDGET:
                     raise DiscoveryCut(
                         ", ".join(self.config.relay_urls), datastreams)
                 seen_ids.add(event.id().to_hex())
-                if coord in seen_coords:
-                    continue
                 seen_coords.add(coord)
-                try:
-                    # Skip events with status=deleted tag (tombstones)
-                    if _is_tombstone(event):
-                        continue
-                    metadata = DatastreamMetadata.from_json(event.content())
-                    # The content is only what its author typed: a listing
-                    # that names another publisher, or another stream than
-                    # the one it is filed under, is forged (it could carry
-                    # its own price and payee for somebody else's stream).
-                    if (metadata.nostr_pubkey != coord[0]
-                            or metadata.stream_name != coord[1]):
-                        continue
-                    datastreams.append(metadata)
-                except Exception as e:
-                    print(f"Error parsing datastream metadata: {e}")
-                if limit and len(datastreams) >= limit:
-                    return datastreams
+                if listed:
+                    datastreams.append(listed)
+                    if limit and len(datastreams) >= limit:
+                        return datastreams
             until = min(e.created_at().as_secs() for e in new)
 
         return datastreams
