@@ -262,7 +262,9 @@ def _weight(item) -> int:
 def _kept_size(item) -> int:
     """What `item`, a listed announcement's id, coordinate and listing, takes
     in memory: sys.getsizeof of it and of all it holds, but not an instance's
-    field names, which are one copy for the whole process."""
+    field names, which are one copy for the whole process. A stream name that
+    is not ASCII also weighs the UTF-8 copy a caller's database leaves on it
+    (SQLite's, when the neuron asks it about each stream)."""
     size, stack = 0, [item]
     while stack:
         held = stack.pop()
@@ -276,6 +278,8 @@ def _kept_size(item) -> int:
             fields = held.__dict__
             size += sys.getsizeof(fields)
             stack.extend(fields.values())
+            if not held.stream_name.isascii():
+                size += len(held.stream_name.encode()) + 1
     return size
 
 

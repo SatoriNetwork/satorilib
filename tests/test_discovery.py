@@ -7,6 +7,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import time
 import tracemalloc
@@ -477,6 +478,33 @@ class TestListedWeight:
             held = tracemalloc.get_traced_memory()[0]
         finally:
             tracemalloc.stop()
+
+        assert weighed >= held
+
+    @pytest.mark.parametrize("char", ["\u00e9", "\u20ac", "\U0001F600"])
+    def test_it_is_no_less_than_held_once_its_name_is_looked_up(self, char):
+        """A caller asks its database about each stream by name, and SQLite
+        leaves a UTF-8 copy on a str that is not ASCII."""
+        data = json.loads(announcement(Keys.generate(), "@", 0)["content"])
+        texts = [json.dumps({**data, "stream_name": f"{char * 2000}{i:03}",
+                             "name": ""}) for i in range(50)]
+        db = sqlite3.connect(":memory:")
+        db.execute("select ?", ("",)).fetchone()
+        kept = [None] * len(texts)
+
+        tracemalloc.start()
+        try:
+            for i, content in enumerate(texts):
+                listing = DatastreamMetadata.from_json(content)
+                name = (listing.stream_name + "x")[:-1]  # the d tag's own str
+                kept[i] = (f"{i:064}", (f"{i:064}", name), listing)
+            weighed = sum(map(client_module._kept_size, kept))
+            for _, _, listing in kept:
+                db.execute("select ?", (listing.stream_name,)).fetchone()
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+            db.close()
 
         assert weighed >= held
 
