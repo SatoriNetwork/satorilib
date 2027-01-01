@@ -5,8 +5,8 @@
 `satorilib` is the shared Python library that underpins the
 [Satori Network](https://github.com/SatoriNetwork). It provides the wallet
 stack, central-server client, datastream concepts, persistence helpers, and
-transport adapters that other Satori components — including the
-[satori-lite](https://github.com/SatoriNetwork/satori-lite) neuron — depend
+transport adapters that other Satori components, including the
+[satori-lite](https://github.com/SatoriNetwork/satori-lite) node, depend
 on.
 
 The library is intended to be consumed as a dependency rather than run on its
@@ -17,7 +17,7 @@ subpackages so that downstream applications can pull in only what they need.
 
 - **Keys and signing** (`satorilib.wallet`)
   Multi-chain key classes for Evrmore, Ravencoin, and Ethereum, with key
-  derivation, encryption at rest, and signing. A neuron holds two keys: the
+  derivation, encryption at rest, and signing. A node holds two keys: the
   **alias**, its automated signing key, kept unencrypted; and the **wallet**,
   the person's own key that holds the funds, encrypted with their password.
   `satorilib.wallet.link` makes the wallet's **link** to its alias: an
@@ -123,9 +123,9 @@ marker; see the suite for details.
 ## Compatibility
 
 `satorilib` is the canonical home for primitives shared across Satori
-components. When integrating with the lightweight neuron build in
+components. When integrating with the lightweight node build in
 [satori-lite](https://github.com/SatoriNetwork/satori-lite), install the
-two repositories into the same environment so the neuron can import
+two repositories into the same environment so the node can import
 `satorilib` directly.
 
 ## Contributing
