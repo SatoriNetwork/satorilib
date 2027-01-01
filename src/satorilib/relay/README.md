@@ -13,7 +13,7 @@ Nostr clients  ──WebSocket────→ nginx ──→ strfry
 
 ## Setup
 
-You need a Linux VPS with Docker and a public IP.
+You need a Linux VPS with Docker and a public IPv4 address: central connects over IPv4, so a relay reachable only over IPv6 is never paid.
 
 1. Pick the relay's key. Any Nostr keypair you hold works: a new one, or your node's (Settings, "Run your own relay" shows it). Keep the private key; it is what spends the rewards.
 
