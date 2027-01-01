@@ -13,6 +13,22 @@ from dataclasses import dataclass, asdict
 from typing import Any
 
 
+# How deep a listing may nest: the object itself is 1, each dict or list inside
+# it one more. The deepest of the 115,718 listings saved from seven relays on
+# 2026-12-31 is 2; a priced one of the neuron's (metadata.market) is 3.
+LISTING_DEPTH_LIMIT = 8
+
+
+def _nests_past(value, levels: int) -> bool:
+    """Whether `value` nests dicts and lists more than `levels` deep, itself
+    counted. It calls itself `levels` deep at most, however deep `value` is."""
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, list):
+        return False
+    return not levels or any(_nests_past(v, levels - 1) for v in value)
+
+
 @dataclass
 class DatastreamMetadata:
     """Public metadata about a datastream.
@@ -46,8 +62,17 @@ class DatastreamMetadata:
 
     @classmethod
     def from_json(cls, json_str: str) -> "DatastreamMetadata":
-        """Deserialize from JSON string."""
-        return cls.from_dict(json.loads(json_str))
+        """Deserialize from JSON string.
+
+        Raises:
+            ValueError: If it is not JSON, or nests deeper than
+                LISTING_DEPTH_LIMIT
+        """
+        data = json.loads(json_str)
+        if _nests_past(data, LISTING_DEPTH_LIMIT):
+            raise ValueError(
+                f"a listing nests {LISTING_DEPTH_LIMIT} deep at most")
+        return cls.from_dict(data)
 
     def is_likely_active(self, last_observation_time: int, max_staleness_multiplier: float = 1.5) -> bool:
         """Check if stream appears to be actively publishing.

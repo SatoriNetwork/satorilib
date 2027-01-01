@@ -18,8 +18,10 @@ from satorilib.satori_nostr import (
     SatoriNostrConfig,
 )
 from satorilib.satori_nostr import client as client_module
+from satorilib.satori_nostr import models
 from satorilib.satori_nostr.models import (
     KIND_DATASTREAM_ANNOUNCE,
+    LISTING_DEPTH_LIMIT,
     DatastreamMetadata,
 )
 from tests.mini_relay import MiniRelay
@@ -412,6 +414,83 @@ class TestDiscoveryBudget:
     def test_the_package_gives_it(self):
         assert "DiscoveryCut" in satori_nostr.__all__
         assert satori_nostr.DiscoveryCut is client_module.DiscoveryCut
+
+
+def nesting(keys: Keys, stream_name: str, created_at: int, field: str,
+            depth: int) -> dict:
+    """An announcement whose listing nests `depth` deep, the object itself
+    counted, by what `field` holds."""
+    data = json.loads(
+        announcement(keys, stream_name, created_at)["content"])
+    of_dicts = field == "metadata"
+    value = {} if of_dicts else []
+    for _ in range(depth - 2):
+        value = {"a": value} if of_dicts else [value]
+    data[field] = value
+    return signed_event(
+        keys, KIND_DATASTREAM_ANNOUNCE, json.dumps(data),
+        [["d", stream_name], ["satori", "datastream"]], created_at)
+
+
+class TestListingDepth:
+    """A listing nests LISTING_DEPTH_LIMIT deep at most, the object itself
+    counted; a deeper one is not listed."""
+
+    @pytest.mark.parametrize("field", ["metadata", "tags", "name"])
+    @pytest.mark.asyncio
+    async def test_one_at_the_limit_is_listed_and_one_past_it_is_not(
+            self, capped_relay, field):
+        keys = Keys.generate()
+        me, now = keys.public_key().to_hex(), int(time.time())
+        past = nesting(keys, "past", now, field, LISTING_DEPTH_LIMIT + 1)
+        at = nesting(keys, "at", now - 1, field, LISTING_DEPTH_LIMIT)
+        capped_relay.events += [past, at, announcement(keys, "flat", now - 2)]
+
+        client = await started_client(capped_relay.url, capped_relay)
+        try:
+            listed = await client.discover_datastreams(limit=None)
+            found = await client.find_datastreams(
+                [(me, "past"), (me, "at"), (me, "flat")])
+        finally:
+            await client.stop()
+
+        assert [s.stream_name for s in listed] == ["at", "flat"]
+        assert set(found) == {(me, "at"), (me, "flat")}
+        copy = json.loads(at["content"])[field]
+        assert listed[0].to_dict()[field] == copy
+        assert found[(me, "at")].to_dict()[field] == copy
+
+    @pytest.mark.asyncio
+    async def test_one_past_the_limit_weighs_as_one_not_listed(
+            self, capped_relay, monkeypatch):
+        weigh, weighed = client_module._weight, []
+        monkeypatch.setattr(
+            client_module, "_weight",
+            lambda item: weighed.append(item) or weigh(item))
+        keys = Keys.generate()
+        me = keys.public_key().to_hex()
+        past = nesting(keys, "past", int(time.time()), "metadata",
+                       LISTING_DEPTH_LIMIT + 1)
+        capped_relay.events.append(past)
+
+        client = await started_client(capped_relay.url, capped_relay)
+        try:
+            assert await client.discover_datastreams(limit=None) == []
+        finally:
+            await client.stop()
+
+        assert weighed == [(past["id"], (me, "xxxx"), "")]
+
+    def test_one_however_deep_is_refused_without_recursing_into_it(
+            self, monkeypatch):
+        """Whatever depth json.loads hands over."""
+        value = []
+        for _ in range(100_000):
+            value = [value]
+        monkeypatch.setattr(models.json, "loads", lambda text: {"tags": value})
+
+        with pytest.raises(ValueError):
+            DatastreamMetadata.from_json("")
 
 
 class TestBatchedLookups:
