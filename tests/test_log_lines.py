@@ -164,3 +164,7 @@ async def test_a_cut_discovery_names_its_relays(monkeypatch, relay):
         assert one_line(str(cut.value))
     finally:
         await client.stop()
+
+
+def test_a_url_that_prints_is_named_bare():
+    assert client_module._named(["ws://a", "ws://b"]) == "ws://a, ws://b"
