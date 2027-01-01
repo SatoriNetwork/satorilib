@@ -34,27 +34,26 @@ STORE = os.path.join(re.search(r'^\s*db\s*=\s*"(.+)"', CONF, re.M).group(1), 'da
 FULL_BYTES = int(re.search(r'^\s*mapsize\s*=\s*(\d+)', CONF, re.M).group(1)) // 16 * 15
 
 
-def refusal(event):
-    """Why this event is not stored, or None when it is."""
-    kind = event.get('kind')
+def refusal(request):
+    """Why the request's event is not stored, or None when it is: Satori's kinds and no other."""
+    kind = request['event'].get('kind')
     if not isinstance(kind, int) or kind not in KINDS:
         return f'blocked: this relay stores only Satori Network events, not kind {kind}'
-    if os.path.getsize(STORE) >= FULL_BYTES:
-        return "error: this relay's store is full"
     return None
 
 
-def main():
+def main(rule=refusal):
+    """Answers strfry's requests by `rule`, and refuses what it would take once the store is full. A relay with
+    another rule for an event, as a Satori node's private relay has, runs this with its own."""
     for line in sys.stdin:
         try:
             request = json.loads(line)
-            event = request['event']
-            event_id = event['id']
+            event_id = request['event']['id']
         except (ValueError, LookupError, TypeError):
             continue        # not a request about an event: strfry waits for no answer to it
         if request.get('type') != 'new' or not isinstance(event_id, str) or not event_id:
             continue
-        why = refusal(event)
+        why = rule(request) or (os.path.getsize(STORE) >= FULL_BYTES and "error: this relay's store is full")
         answer = {'id': event_id, 'action': 'reject', 'msg': why} if why else {'id': event_id, 'action': 'accept'}
         print(json.dumps(answer), flush=True)
 

@@ -18,7 +18,8 @@ CAP = int(re.search(r'mapsize = (\d+)', (BUNDLE / 'strfry.conf').read_text()).gr
 
 @pytest.fixture
 def ask(tmp_path):
-    """Asks the policy about an event of `kind` with the store `size` bytes long (none of them on the disk)."""
+    """Asks a policy in the bundle's folder (its own, unless another is named) about an event of `kind` that came by
+    `source`, with the store `size` bytes long (none of them on the disk)."""
     etc, app = tmp_path / 'etc', tmp_path / 'app'
     etc.mkdir()
     (app / 'strfry-db').mkdir(parents=True)
@@ -26,11 +27,11 @@ def ask(tmp_path):
         shutil.copy(BUNDLE / name, etc / name)
     assert re.findall(r'plugin = "/etc/(.*)"', (etc / 'strfry.conf').read_text()) == ['write-policy.py']
 
-    def ask(kind, size=0):
+    def ask(kind, size=0, source='IP4', policy='write-policy.py'):
         with open(app / 'strfry-db' / 'data.mdb', 'wb') as store:
             store.truncate(size)
-        request = {'type': 'new', 'event': {'id': 'e', 'pubkey': '0' * 64, 'kind': kind, 'tags': []}, 'sourceType': 'IP4'}
-        ran = subprocess.run([etc / 'write-policy.py'], cwd=app, input=json.dumps(request) + '\n',
+        request = {'type': 'new', 'event': {'id': 'e', 'pubkey': '0' * 64, 'kind': kind, 'tags': []}, 'sourceType': source}
+        ran = subprocess.run([etc / policy], cwd=app, input=json.dumps(request) + '\n',
                              capture_output=True, text=True, timeout=30)
         assert ran.returncode == 0, ran.stderr
         return json.loads(ran.stdout)
@@ -56,3 +57,24 @@ def test_a_full_relay_refuses_every_event_and_says_why(ask):
     assert ask(models.KIND_DATASTREAM_DATA, CAP // 16 * 15) == {
         'id': 'e', 'action': 'reject', 'msg': "error: this relay's store is full"}
     assert ask(models.KIND_DATASTREAM_DATA, CAP)['action'] == 'reject'
+
+
+def test_a_policy_with_a_rule_of_its_own_runs_the_bundles_and_a_full_store_refuses_for_it_too(ask, tmp_path):
+    """A Satori node's private relay takes events by its own rule, not by their kind: its policy is a file beside the
+    bundle's that runs the bundle's with that rule."""
+    own = tmp_path / 'etc' / 'own-policy.py'
+    own.write_text("""#!/usr/bin/env python3
+import importlib.util
+import os
+spec = importlib.util.spec_from_file_location('bundle', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'write-policy.py'))
+bundle = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bundle)
+bundle.main(lambda request: None if request['sourceType'] == 'Sync' else 'blocked: not synced in')
+""")
+    own.chmod(0o755)
+    assert ask(1, source='Sync', policy=own.name) == {'id': 'e', 'action': 'accept'}
+    assert ask(models.KIND_DATASTREAM_DATA, policy=own.name) == {
+        'id': 'e', 'action': 'reject', 'msg': 'blocked: not synced in'}
+    assert ask(1, CAP // 16 * 15, source='Sync', policy=own.name) == {
+        'id': 'e', 'action': 'reject', 'msg': "error: this relay's store is full"}
+    assert ask(models.KIND_DATASTREAM_DATA, CAP // 16 * 15, policy=own.name)['msg'] == 'blocked: not synced in'
