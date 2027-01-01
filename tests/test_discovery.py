@@ -4,8 +4,12 @@ batched queries, and scoped live subscriptions.
 Uses a MiniRelay with max_limit=500 to mimic strfry's maxFilterLimit.
 """
 import asyncio
+import importlib.util
 import json
+import os
+import sys
 import time
+import tracemalloc
 
 import pytest
 import pytest_asyncio
@@ -182,7 +186,8 @@ def observation(keys: Keys, stream_name: str, created_at: int,
 
 class TestDiscoveryBudget:
     """A discovery holds DISCOVERY_BYTE_BUDGET at most: every announcement it
-    reads is weighed (_weight), and one that would pass the budget raises."""
+    reads is weighed, a listed one by what is kept of it (_kept_size) and one
+    not listed by _weight, and one that would pass the budget raises."""
 
     @staticmethod
     async def discovers(relay, limit=None):
@@ -198,12 +203,23 @@ class TestDiscoveryBudget:
     def budget_of(monkeypatch, announcements: int):
         """Room for that many, each weighing 1."""
         monkeypatch.setattr(client_module, "_weight", lambda item: 1)
+        monkeypatch.setattr(client_module, "_kept_size", lambda item: 1)
         monkeypatch.setattr(
             client_module, "DISCOVERY_BYTE_BUDGET", announcements)
 
-    def test_the_budget_is_a_share_of_the_memory(self):
-        assert (client_module.DISCOVERY_BYTE_BUDGET
-                == 8 * client_module._queue_budget())
+    @pytest.mark.parametrize("memory, most", [
+        (512 << 20, 128 << 20), (2 << 30, 256 << 20)])
+    def test_the_budget_is_an_eighth_of_the_memory_128_mib_at_least(
+            self, monkeypatch, memory, most):
+        """As the module builds it on a machine of that much."""
+        monkeypatch.setattr(os, "sysconf", {
+            "SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": memory // 4096}.__getitem__)
+        spec = importlib.util.spec_from_file_location(
+            "satorilib.satori_nostr.client_as_built", client_module.__file__)
+        built = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(built)
+
+        assert built.DISCOVERY_BYTE_BUDGET == most
 
     @pytest.mark.asyncio
     async def test_one_past_the_budget_raises_with_what_it_listed(
@@ -277,7 +293,8 @@ class TestDiscoveryBudget:
     async def test_the_budget_is_of_weight_not_of_number(
             self, capped_relay, monkeypatch):
         """200 small announcements fit where 200 large ones do not."""
-        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", 2 << 20)
+        monkeypatch.setattr(
+            client_module, "DISCOVERY_BYTE_BUDGET", 512 << 10)
         keys = Keys.generate()
         now = int(time.time())
         for i in range(200):
@@ -291,8 +308,8 @@ class TestDiscoveryBudget:
                 keys, f"s{i}", now - i, description="x" * 4000))
         with pytest.raises(DiscoveryCut) as cut:
             await self.discovers(capped_relay)
-        # 16,000 bytes and more each, of the 2 MiB
-        assert 60 < len(cut.value.datastreams) < 132
+        # 4,000 bytes and more each, of the 512 KiB
+        assert 80 < len(cut.value.datastreams) < 132
 
     @pytest.mark.asyncio
     async def test_a_forged_listing_is_held_too(
@@ -414,6 +431,77 @@ class TestDiscoveryBudget:
     def test_the_package_gives_it(self):
         assert "DiscoveryCut" in satori_nostr.__all__
         assert satori_nostr.DiscoveryCut is client_module.DiscoveryCut
+
+
+class TestListedWeight:
+    """A listed announcement weighs what is kept of it, its id, coordinate and
+    listing, as they stand in memory (_kept_size)."""
+
+    def test_it_is_the_size_of_all_that_is_held_but_the_field_names(self):
+        number, metadata = [1.5], {}
+        metadata["k"] = {"j": number}
+        listing = DatastreamMetadata(
+            stream_name="s", nostr_pubkey="p" * 64, name="n",
+            description="d" * 100, encrypted=False, price_per_obs=1000,
+            created_at=1_700_000_000, cadence_seconds=60, tags=["a", "bb"],
+            metadata=metadata)
+        coord = (listing.nostr_pubkey, listing.stream_name)
+        kept = ("e" * 64, coord, listing)
+
+        held = [kept, kept[0], coord, *coord,
+                listing, listing.__dict__, *listing.__dict__.values(),
+                *listing.tags,
+                "k", metadata["k"], "j", number, number[0]]
+
+        assert client_module._kept_size(kept) == sum(map(sys.getsizeof, held))
+
+    @pytest.mark.parametrize("fields", [
+        {},
+        {"metadata": {"a": [1.5] * 200, "b": [1000] * 200, "c": [{}] * 200}},
+        {"metadata": {str(i): None for i in range(200)}},
+        {"description": "\U0001F600" * 2000, "tags": ["é€"] * 200},
+    ], ids=["plain", "numbers", "keys", "wide text"])
+    def test_it_is_no_less_than_the_memory_taken(self, fields):
+        data = json.loads(announcement(Keys.generate(), "@", 0)["content"])
+        text = json.dumps({**data, **fields})
+        texts = [text.replace('"@"', f'"s{i:03}"') for i in range(200)]
+        kept = [None] * len(texts)
+
+        tracemalloc.start()
+        try:
+            for i, content in enumerate(texts):
+                listing = DatastreamMetadata.from_json(content)
+                kept[i] = (f"{i:064}", (f"{i:064}", listing.stream_name),
+                           listing)
+            weighed = sum(map(client_module._kept_size, kept))
+            held = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+
+        assert weighed >= held
+
+    @pytest.mark.asyncio
+    async def test_a_discovery_weighs_each_listed_one_so(
+            self, capped_relay, monkeypatch):
+        """Room for exactly what is kept of them all lists them all, and a
+        byte less does not."""
+        keys = Keys.generate()
+        me, now = keys.public_key().to_hex(), int(time.time())
+        events = [announcement(keys, f"s{i:02}", now - i) for i in range(20)]
+        capped_relay.events += events
+        most = sum(client_module._kept_size((
+            e["id"], (me, f"s{i:02}"),
+            DatastreamMetadata.from_json(e["content"])))
+            for i, e in enumerate(events))
+
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", most)
+        streams, _ = await TestDiscoveryBudget.discovers(capped_relay)
+        assert len(streams) == 20
+
+        monkeypatch.setattr(client_module, "DISCOVERY_BYTE_BUDGET", most - 1)
+        with pytest.raises(DiscoveryCut) as cut:
+            await TestDiscoveryBudget.discovers(capped_relay)
+        assert len(cut.value.datastreams) == 19
 
 
 def nesting(keys: Keys, stream_name: str, created_at: int, field: str,

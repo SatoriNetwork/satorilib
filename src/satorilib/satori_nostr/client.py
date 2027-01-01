@@ -7,6 +7,7 @@ Provides APIs for:
 import asyncio
 import logging
 import os
+import sys
 import threading
 import time
 import json
@@ -238,11 +239,11 @@ def _queue_budget() -> int:
 
 
 QUEUE_BYTE_BUDGET = _queue_budget()
-# What one discovery may hold, what it keeps of its announcements weighed as the
-# queues' events are (_weight): 1/4 of the memory, 256 MiB at least. The largest
-# catalog of a Satori relay on 2026-12-31, 35,373 announcements of which 34,814
-# are listed, weighs 242 MiB.
-DISCOVERY_BYTE_BUDGET = 8 * QUEUE_BYTE_BUDGET
+# What one discovery may hold: 1/8 of the memory, 128 MiB at least. A listed
+# announcement weighs what is kept of it (_kept_size), one not listed as the
+# queues' events do (_weight). The largest catalog of a Satori relay on
+# 2026-12-31, 35,373 announcements of which 34,814 are listed, weighs 64 MiB.
+DISCOVERY_BYTE_BUDGET = 4 * QUEUE_BYTE_BUDGET
 
 
 def _weight(item) -> int:
@@ -256,6 +257,26 @@ def _weight(item) -> int:
         return QUEUE_BYTE_BUDGET + 1
     return (1024 + 4 * len(text) + 96 * sum(map(text.count, ",:["))
             + 256 * text.count("{"))
+
+
+def _kept_size(item) -> int:
+    """What `item`, a listed announcement's id, coordinate and listing, takes
+    in memory: sys.getsizeof of it and of all it holds, but not an instance's
+    field names, which are one copy for the whole process."""
+    size, stack = 0, [item]
+    while stack:
+        held = stack.pop()
+        size += sys.getsizeof(held)
+        if isinstance(held, dict):
+            stack.extend(held)
+            stack.extend(held.values())
+        elif isinstance(held, (list, tuple)):
+            stack.extend(held)
+        elif isinstance(held, DatastreamMetadata):
+            fields = held.__dict__
+            size += sys.getsizeof(fields)
+            stack.extend(fields.values())
+    return size
 
 
 # Every queue of every client in this process: QUEUE_BYTE_BUDGET is theirs
@@ -1054,14 +1075,16 @@ class SatoriNostr:
                                 listed = metadata
                     except Exception as e:
                         print(f"Error parsing datastream metadata: {e!r}")
-                # Listed or not, its id and coordinate are remembered. Its
-                # content, or what is read from that, is kept only if listed.
-                # The name is never parsed, so it weighs by its length alone:
-                # as that many plain characters, whatever _weight would read
-                # into its marks.
-                held += _weight((event.id().to_hex(),
-                                 (coord[0], "x" * len(coord[1])),
-                                 event.content() if listed else ""))
+                # Listed or not, its id and coordinate are remembered, and
+                # the listing only if listed: a listed one weighs what is kept
+                # of it. One not listed has its name never parsed, so that
+                # weighs by its length alone: as that many plain characters,
+                # whatever _weight would read into its marks.
+                if listed:
+                    held += _kept_size((event.id().to_hex(), coord, listed))
+                else:
+                    held += _weight((event.id().to_hex(),
+                                     (coord[0], "x" * len(coord[1])), ""))
                 if held > DISCOVERY_BYTE_BUDGET:
                     raise DiscoveryCut(
                         _named(self.config.relay_urls), datastreams)
