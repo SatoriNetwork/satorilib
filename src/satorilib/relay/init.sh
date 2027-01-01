@@ -7,7 +7,7 @@ set -e
 
 if [ -z "$NOSTR_PUBKEY" ]; then
   echo "ERROR: NOSTR_PUBKEY environment variable is required."
-  echo "Set it to your neuron's 64-character lowercase hex Nostr public key."
+  echo "Set it to your node's 64-character lowercase hex Nostr public key."
   exit 1
 fi
 

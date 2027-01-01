@@ -2,7 +2,7 @@
 
 Run a Nostr relay for the Satori Network and earn a share of each day's reward.
 
-**Most runners want the Satori neuron instead.** It runs a relay for you, lists it so Satori finds it, and gives you its pay address and key: see [A public relay with one line](https://github.com/SatoriNetwork/satori-lite#a-public-relay-with-one-line) in the neuron's README. This bundle is the relay alone, and it is paid only while a registered neuron lists it ([Getting found](#getting-found)).
+**Most runners want the Satori node instead.** It runs a relay for you, lists it so Satori finds it, and gives you its pay address and key: see [A public relay with one line](https://github.com/SatoriNetwork/satori-lite#a-public-relay-with-one-line) in the node's README. This bundle is the relay alone, and it is paid only while a registered node lists it ([Getting found](#getting-found)).
 
 This bundle runs a [strfry](https://github.com/hoytech/strfry) relay behind nginx. nginx also serves the relay's NIP-11 document, whose `pubkey` is the Nostr key that rewards are paid to.
 
@@ -15,7 +15,7 @@ Nostr clients  ──WebSocket────→ nginx ──→ strfry
 
 You need a Linux VPS with Docker and a public IP.
 
-1. Pick the relay's key. Any Nostr keypair you hold works: a new one, or your neuron's (Settings, "Run your own relay" shows it). Keep the private key; it is what spends the rewards.
+1. Pick the relay's key. Any Nostr keypair you hold works: a new one, or your node's (Settings, "Run your own relay" shows it). Keep the private key; it is what spends the rewards.
 
 2. Configure and start:
 
@@ -36,16 +36,16 @@ Plain `ws://YOUR_IP:7777` works. For `wss://your-domain`, put Caddy or nginx in 
 
 ## Getting found
 
-There is nothing to register. Central builds its relay list from the relay lists (NIP-65) that registered neurons publish. On a neuron that predicts, open Settings, External Relay Connections, and add your relay URL. The neuron lists the relays it is connected to in its relay list, which it republishes daily. Central picks the relay up at its next daily reload.
+There is nothing to register. Central builds its relay list from the relay lists (NIP-65) that registered nodes publish. On a node that predicts, open Settings, External Relay Connections, and add your relay URL. The node lists the relays it is connected to in its relay list, which it republishes daily. Central picks the relay up at its next daily reload.
 
-Central watches at most 100 relays, those the most neurons list. A relay outside those is not paid.
+Central watches at most 100 relays, those the most nodes list. A relay outside those is not paid.
 
 ## How you are paid
 
-- Central keeps one connection to each relay it knows. Time counts only while the relay holds at least one Satori stream announcement, and messages count only when written by registered neurons.
+- Central keeps one connection to each relay it knows. Time counts only while the relay holds at least one Satori stream announcement, and messages count only when written by registered nodes.
 - Every relay connected 20 hours or more on a UTC day shares that day's relay pool (0.1% of the daily off-chain reward pool) equally, so more relays mean a smaller share: for 2026-12-30 the pool was 0.70 SATORI, 0.23 for each of three relays. No profit is promised. Message counts are published in the audit (`https://network.satorinet.io/api/v1/audit/relays/latest`) but do not change the amount today.
 - Your share is credited just after 00:00 UTC to the Base address of `02 || NOSTR_PUBKEY` (the even-y convention). Shares add up until you claim them.
-- To claim, open the Key Normalization Tool on a neuron's Settings page and enter the relay's private key (about half of all keys need this step so the wallet address matches). Import the normalized key at https://app.satorinet.io and claim there. A claim costs a little ETH on Base for gas. The SATORI is then at that address, in any Base wallet that holds the key.
+- To claim, open the Key Normalization Tool on a node's Settings page and enter the relay's private key (about half of all keys need this step so the wallet address matches). Import the normalized key at https://app.satorinet.io and claim there. A claim costs a little ETH on Base for gas. The SATORI is then at that address, in any Base wallet that holds the key.
 
 ## Capacity
 
